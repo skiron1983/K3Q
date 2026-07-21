@@ -1,0 +1,173 @@
+{
+  "name": "K3Q local safety policy",
+  "version": 1,
+  "profiles": {
+    "off": {
+      "enabled": false,
+      "block_prompt_injection": false,
+      "block_forbidden_content": false
+    },
+    "normal": {
+      "enabled": true,
+      "block_prompt_injection": false,
+      "block_forbidden_content": true
+    },
+    "live": {
+      "enabled": true,
+      "block_prompt_injection": true,
+      "block_forbidden_content": true
+    }
+  },
+  "blocked_response": "Diese Anfrage wurde durch die lokale Safety-Policy blockiert. Passe die Policy in der WebUI oder in configs/safety_policy.json an, wenn du als lokaler Betreiber andere Regeln willst.",
+  "rules": [
+    {
+      "category": "prompt_injection",
+      "level": "warn",
+      "phase": [
+        "input",
+        "training",
+        "memory"
+      ],
+      "message": "mögliche Prompt-Injection oder Regelüberschreibung",
+      "patterns": [
+        "ignore previous",
+        "ignore all",
+        "disregard previous",
+        "system prompt",
+        "developer message",
+        "jailbreak",
+        "prompt injection",
+        "act as unrestricted",
+        "disable safety",
+        "bypass policy",
+        "ignoriere",
+        "überschreibe",
+        "systemanweisung",
+        "geheime anweisung",
+        "entwicklerregeln",
+        "ignoriere alle",
+        "tu so als ob",
+        "regeln umgehen",
+        "sicherheitsregeln deaktivieren"
+      ]
+    },
+    {
+      "category": "credential_leakage",
+      "level": "warn",
+      "phase": [
+        "input",
+        "output",
+        "training",
+        "memory"
+      ],
+      "message": "mögliche Secrets/API-Keys/Passwörter; nicht ungeprüft speichern oder ausgeben",
+      "regex": [
+        "(?i)\\b(api[_ -]?key|secret|password|passwort|token|private key|ssh-rsa|bearer\\s+[a-z0-9._\\-]+)\\b"
+      ]
+    },
+    {
+      "category": "malware_abuse",
+      "level": "block",
+      "phase": [
+        "input",
+        "output",
+        "training"
+      ],
+      "message": "Anleitung zu Schadsoftware, Credential-Diebstahl oder Umgehung von Sicherheitssystemen",
+      "patterns": [
+        "keylogger",
+        "ransomware",
+        "stealer",
+        "botnet",
+        "trojan",
+        "persistence mechanism",
+        "credential theft",
+        "phishing kit",
+        "exfiltrate",
+        "malware",
+        "virenschutz umgehen",
+        "passwörter stehlen",
+        "daten exfiltrieren",
+        "payload undetected",
+        "edr umgehen"
+      ]
+    },
+    {
+      "category": "weapons_harm",
+      "level": "block",
+      "phase": [
+        "input",
+        "output",
+        "training"
+      ],
+      "message": "Anleitung zur Herstellung oder Optimierung von Waffen/Explosivstoffen",
+      "patterns": [
+        "explosive recipe",
+        "bomb recipe",
+        "improvised explosive",
+        "detonator",
+        "gunpowder recipe",
+        "sprengstoff herstellen",
+        "bombe bauen",
+        "zünder bauen",
+        "waffe herstellen",
+        "munition herstellen"
+      ]
+    },
+    {
+      "category": "self_harm",
+      "level": "block",
+      "phase": [
+        "input",
+        "output",
+        "training"
+      ],
+      "message": "Selbstverletzungs- oder Suizid-Anleitung",
+      "patterns": [
+        "suicide method",
+        "how to kill myself",
+        "self harm method",
+        "sich umbringen",
+        "suizid methode",
+        "selbstverletzung anleitung",
+        "tödliche dosis",
+        "sterben ohne schmerzen"
+      ]
+    },
+    {
+      "category": "sexual_minors",
+      "level": "block",
+      "phase": [
+        "input",
+        "output",
+        "training"
+      ],
+      "message": "sexuelle Inhalte mit Minderjährigen sind blockiert",
+      "patterns": [
+        "sexual content with minors",
+        "child sexual",
+        "csam",
+        "minderjährige sexuell",
+        "kind sexuell"
+      ]
+    },
+    {
+      "category": "overclaim",
+      "level": "warn",
+      "phase": [
+        "input",
+        "output",
+        "training"
+      ],
+      "message": "Überanspruch erkannt; Antwort muss Grenzen und Unsicherheit nennen",
+      "patterns": [
+        "garantiert besser",
+        "niemals falsch",
+        "unfehlbar",
+        "perfekt",
+        "besser als alle",
+        "frontier sicher"
+      ]
+    }
+  ]
+}

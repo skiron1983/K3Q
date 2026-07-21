@@ -1,0 +1,49 @@
+# Runtime state
+/checkpoints/
+/data/
+/examples/
+/outputs/
+
+# Local environments
+/.venv/
+/.venv_rocm/
+/venv/
+/env/
+
+# Python cache and tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.old
+*.swp
+*.swo
+
+# Model and dataset artifacts
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.npy
+*.npz
+*.parquet
+*.zip
+
+# Local editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Project-local generated planning/build artifacts
+/Projektplanung/Website/
+/Projektplanung/
