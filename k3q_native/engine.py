@@ -989,6 +989,21 @@ class K3QNativeEngine:
     def _native_output_unstable(self, raw: str, answer: str, user_text: str = "") -> bool:
         return bool(self._native_output_quality_flags(raw, answer, user_text=user_text))
 
+    def _clean_prompt_binding(self, user_text: str) -> Optional[str]:
+        if self.trained_steps <= 0:
+            return None
+        bound_answer = self._prompt_binding_lookup(user_text)
+        if not bound_answer:
+            return None
+        bound_flags = self._native_output_quality_flags(
+            bound_answer,
+            bound_answer,
+            user_text=user_text,
+            witness_text=bound_answer,
+            enforce_topic=False,
+        )
+        return None if bound_flags else bound_answer
+
     def _numeric_tokens(self, text: str) -> List[str]:
         return re.findall(r"(?<![\w])[-+]?\d+(?:[.,]\d+)?(?![\w])", text or "", flags=re.UNICODE)
 
@@ -1231,6 +1246,48 @@ class K3QNativeEngine:
             safety_report.as_markdown(),
         )
 
+    def _binding_fast_release(self, user_text: str, answer: str, safety_report: SafetyReport) -> Tuple[str, str, str, str, str]:
+        graph, release_report = self._build_release_crystal(
+            user_text,
+            answer,
+            witness_answer=answer,
+            witness_label="SFT-Zeuge",
+            flags=[],
+            candidate_label="Binding-Kandidat",
+        )
+        if self.cfg.output_filter_enabled:
+            output_safety = self.safety.inspect_output(answer)
+            if output_safety.findings:
+                safety_report.findings.extend(output_safety.findings)
+            if output_safety.blocked:
+                answer = self.safety.blocked_response(output_safety)
+        self.last_crystal = graph
+        self.last_report = release_report
+        self.last_arena_trace = None
+        self.last_genome = None
+        self.last_memory_court = None
+        self.last_tachyon_trace = None
+        self.last_safety = safety_report
+        self.last_release_decision = CrystalReleaseDecision(
+            answer,
+            answer,
+            "binding-crystal",
+            True,
+            [],
+            ["Sauberes Prompt-Binding wurde vor generischer ChatControl priorisiert."],
+            release_report,
+            graph,
+        )
+        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "assistant", "content": answer})
+        return (
+            answer,
+            graph.summary(32),
+            release_report.as_markdown(),
+            "Tachyon/Arena uebersprungen: sauberes Prompt-Binding wurde freigegeben.",
+            safety_report.as_markdown(),
+        )
+
     def chat(self, user_text: str, max_new_bytes: Optional[int] = None, temperature: Optional[float] = None, force_bootstrap: bool = False, latency_mode: Optional[str] = None) -> Tuple[str, str, str, str, str]:
         pre_safety = self.safety.inspect_text(user_text, phase="input")
         self.last_release_decision = None
@@ -1248,29 +1305,18 @@ class K3QNativeEngine:
         control_candidate: Optional[ChatControlCandidate] = None
         if bool(getattr(self.cfg, "chat_control_enabled", True)) and self.chat_control is not None and not force_bootstrap:
             control_candidate = self.chat_control.propose(user_text)
+            if (
+                control_candidate is not None
+                and control_candidate.preemptive
+                and control_candidate.intent in {"arithmetic", "correction"}
+            ):
+                return self._chat_control_release(user_text, control_candidate, pre_safety)
+            bound_answer = self._clean_prompt_binding(user_text)
+            if bound_answer:
+                return self._binding_fast_release(user_text, bound_answer, pre_safety)
             if control_candidate is not None and control_candidate.preemptive:
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
             if control_candidate is not None and control_candidate.intent == "unknown_definition":
-                bound_answer = self._prompt_binding_lookup(user_text) if self.trained_steps > 0 else None
-                if bound_answer:
-                    bound_flags = self._native_output_quality_flags(
-                        bound_answer,
-                        bound_answer,
-                        user_text=user_text,
-                        witness_text=bound_answer,
-                        enforce_topic=False,
-                    )
-                    if not bound_flags:
-                        return self._chat_control_release(
-                            user_text,
-                            ChatControlCandidate(
-                                "fast_definition_binding",
-                                bound_answer,
-                                confidence=0.86,
-                                notes=("fast-sft-definition-binding",),
-                            ),
-                            pre_safety,
-                        )
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
 
         best_graph, memories, court_report, report, trace, genome, safety_report, tachyon_trace = self._build_frontier_state(user_text, latency_mode=latency_mode)
