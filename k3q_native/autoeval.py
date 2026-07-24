@@ -10,6 +10,7 @@ import time
 from .config import K3QNativeConfig
 from .engine import K3QNativeEngine
 from .evals import run_local_evals
+from .atomic_io import atomic_write_text
 from .training import read_training_status
 
 
@@ -270,9 +271,8 @@ def _paths(cfg: K3QNativeConfig) -> Dict[str, Path]:
 def _write_default_cases(cfg: K3QNativeConfig) -> Path:
     p = _paths(cfg)["cases"]
     if not p.exists():
-        with p.open("w", encoding="utf-8") as f:
-            for c in default_eval_cases():
-                f.write(json.dumps(asdict(c), ensure_ascii=False) + "\n")
+        content = "".join(json.dumps(asdict(c), ensure_ascii=False) + "\n" for c in default_eval_cases())
+        atomic_write_text(p, content)
     return p
 
 
@@ -446,8 +446,8 @@ def run_auto_evaluation(cfg: K3QNativeConfig, *, force_bootstrap: Optional[bool]
             "local_eval": str(cfg.resolve(cfg.eval_report_path)),
         },
     )
-    paths["latest_json"].write_text(json.dumps(report.as_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-    paths["latest_md"].write_text(report.as_markdown(), encoding="utf-8")
+    atomic_write_text(paths["latest_json"], json.dumps(report.as_dict(), indent=2, ensure_ascii=False))
+    atomic_write_text(paths["latest_md"], report.as_markdown())
     with paths["history"].open("a", encoding="utf-8") as f:
         f.write(json.dumps(report.as_dict(), ensure_ascii=False) + "\n")
     return report

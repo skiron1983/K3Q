@@ -6,6 +6,7 @@ import json
 import time
 from typing import List, Tuple
 
+from .atomic_io import atomic_write_text
 from .crystal import CrystalGraph, split_terms, stable_hash
 
 
@@ -42,9 +43,8 @@ class ReflexStore:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         out = sorted(self.reflexes, key=lambda r: (r.uses, r.confidence, r.updated_at), reverse=True)[: self.max_records]
-        with self.path.open("w", encoding="utf-8") as f:
-            for r in out:
-                f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+        content = "".join(json.dumps(asdict(r), ensure_ascii=False) + "\n" for r in out)
+        atomic_write_text(self.path, content)
         self.reflexes = out
 
     def _graph_terms(self, graph: CrystalGraph) -> set[str]:

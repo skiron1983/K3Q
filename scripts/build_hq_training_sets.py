@@ -292,7 +292,7 @@ def build_wissen() -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for term, answer, keywords, domain in WISSEN_FACTS:
         question = f"Was ist {term}?"
-        for i, template in enumerate(QUESTION_TEMPLATES_DE):
+        for _i, template in enumerate(QUESTION_TEMPLATES_DE):
             q = template.format(question=question, term=term)
             rows.append(
                 row(

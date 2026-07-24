@@ -10,6 +10,7 @@ import re
 import time
 
 from .accelerator import get_accelerator_info
+from .atomic_io import atomic_write_text
 from .config import K3QNativeConfig
 from .training import _extract_sft_from_object, extract_texts_from_file, is_validation_path, iter_training_files
 
@@ -227,22 +228,21 @@ def _take_balanced(records: List[LargeRunRecord], limit: int, knowledge_ratio: f
 
 
 def _write_pack(records: List[LargeRunRecord], path: Path, split: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for i, record in enumerate(records, 1):
-            handle.write(
-                json.dumps(
-                    {
-                        "text": record.text,
-                        "source_file": record.source,
-                        "group": record.group,
-                        "split": split,
-                        "large_run_index": i,
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n"
+    lines = []
+    for i, record in enumerate(records, 1):
+        lines.append(
+            json.dumps(
+                {
+                    "text": record.text,
+                    "source_file": record.source,
+                    "group": record.group,
+                    "split": split,
+                    "large_run_index": i,
+                },
+                ensure_ascii=False,
             )
+        )
+    atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
 def _summary(records: List[LargeRunRecord]) -> dict[str, Any]:
@@ -361,7 +361,7 @@ def write_large_run_report(report: dict[str, Any], out_dir: Path) -> dict[str, P
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "latest.json"
     md_path = out_dir / "latest.md"
-    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(json_path, json.dumps(report, indent=2, ensure_ascii=False))
     selected = report.get("selected") or {}
     train = selected.get("train") or {}
     validation = selected.get("validation") or {}
@@ -404,5 +404,5 @@ def write_large_run_report(report: dict[str, Any], out_dir: Path) -> dict[str, P
         f"--epochs {plan.get('epochs')} --batch {plan.get('batch_size')} "
         f"--lr {plan.get('learning_rate')} --repair-lr {plan.get('repair_learning_rate')}`"
     )
-    md_path.write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(md_path, "\n".join(lines))
     return {"json": json_path, "markdown": md_path}

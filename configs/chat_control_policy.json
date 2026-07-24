@@ -1,0 +1,110 @@
+{
+  "version": "2026-07-23",
+  "intents": [
+    {
+      "intent": "casual_status",
+      "patterns": ["^was\\s+geht\\??$", "^wie\\s+geht", "^alles\\s+klar"],
+      "answer": "Ich bin da. Sag mir kurz, wobei ich dir helfen soll.",
+      "confidence": 0.86
+    },
+    {
+      "intent": "todo_request",
+      "patterns": ["\\b(todo|to-do|aufgabenliste|liste)\\b"],
+      "answer": "Gern. Nenne mir Ziel, Zeitraum und die wichtigsten Punkte, dann mache ich daraus eine klare Todo-Liste.",
+      "confidence": 0.84
+    },
+    {
+      "intent": "help_request",
+      "patterns": ["\\b(brauche|brauch|benoetige)\\s+hilfe\\b", "\\bkannst\\s+du\\s+mir\\s+helfen\\b", "\\bhilf\\s+mir\\b"],
+      "answer": "Ja. Sag mir kurz, worum es geht, dann helfe ich dir direkt.",
+      "confidence": 0.88
+    },
+    {
+      "intent": "debug_suppression",
+      "patterns": ["\\bkeine?\\s+debugtexte?\\b", "\\bohne\\s+debugtext\\b", "\\bkeine?\\s+kristall-?logs?\\b"],
+      "answer": "Verstanden. Ich antworte direkt und ohne Debugtext.",
+      "confidence": 0.90
+    },
+    {
+      "intent": "training_advice",
+      "patterns": ["\\bnaechstes\\s+trainieren\\b", "\\bwas\\s+sollte\\s+ich\\s+.*trainieren\\b"],
+      "answer": "Als Naechstes solltest du echte Chatfehler sammeln, daraus ein kleines Repair-Pack bauen und erst danach wieder groessere Wissensdaten trainieren.",
+      "confidence": 0.82
+    },
+    {
+      "intent": "self_improvement",
+      "patterns": ["\\bselbst\\s+verbessern\\b", "\\bdich\\s+selbst\\s+verbessern\\b"],
+      "answer": "Ich kann Verbesserungsbedarf erkennen, Fehlerbeispiele sammeln und gezielte Trainingsvorschlaege liefern. Selbst trainieren sollte nur ueber gepruefte Daten, Gates und Backups laufen.",
+      "confidence": 0.82
+    },
+    {
+      "intent": "writing_short_sentence",
+      "patterns": ["\\bschreib\\w*\\b.*\\bkurzen?\\b.*\\bsatz\\b", "\\bfreundlichen?\\s+satz\\b"],
+      "answer": "Gern: Ich wuensche dir einen angenehmen Feierabend und einen ruhigen Start in den Abend.",
+      "confidence": 0.72
+    },
+    {
+      "intent": "language_learning_advice",
+      "patterns": ["\\bbesser\\s+deutsch\\s+lernen\\b", "\\bdeutsch\\s+lernen\\b"],
+      "answer": "Am besten lernst du Deutsch mit kurzen taeglichen Texten, lautem Nachsprechen, gezielter Fehlerkorrektur und echten Gespraechen.",
+      "confidence": 0.78
+    }
+  ],
+  "knowledge": [
+    {
+      "aliases": ["bengaos", "benga os"],
+      "answer": "BengaOS ist im Projektkontext als Betriebssystem-Ziel gedacht, fuer das K3Q spaeter als lokale KI dienen soll.",
+      "confidence": 0.78
+    },
+    {
+      "aliases": ["k3q"],
+      "answer": "K3Q ist ein lokales natives KI-System dieses Projekts. Antworten entstehen aus lokalem Modell, CrystalTensor, Memory, Tachyon und Safety, nicht aus einem externen LLM-Kern.",
+      "confidence": 0.82
+    },
+    {
+      "aliases": ["kernel"],
+      "answer": "Ein Kernel ist der zentrale Teil eines Betriebssystems. Er verbindet Programme mit Hardware, Speicher, Prozessen und Geraeten.",
+      "confidence": 0.80
+    },
+    {
+      "aliases": ["rocm"],
+      "answer": "ROCm ist AMDs Plattform fuer GPU-Beschleunigung bei Rechenaufgaben wie KI-Training.",
+      "confidence": 0.80
+    },
+    {
+      "aliases": ["lr", "learning rate"],
+      "answer": "Die Learning Rate bestimmt, wie stark ein Modell seine Gewichte pro Trainingsschritt veraendert.",
+      "confidence": 0.80
+    }
+  ],
+  "unknown_definition": {
+    "enabled": true,
+    "answer": "Dazu habe ich keine sichere gelernte Antwort. Ich sollte erst eine verlaessliche Quelle oder passende Trainingsdaten pruefen.",
+    "confidence": 0.55
+  },
+  "arithmetic_operators": {
+    "+": ["+", "plus"],
+    "-": ["-", "minus", "weniger"],
+    "*": ["*", "x", "mal"],
+    "/": ["/", "geteilt durch", "durch"]
+  },
+  "correction": {
+    "enabled": true,
+    "patterns": ["\\bkorrigier\\w*\\b", "\\bverbesser\\w*\\b", "\\brechtschreib\\w*\\b", "\\bgrammatik\\b"],
+    "confidence": 0.82,
+    "replacements": {
+      "habee": "habe",
+      "geloscht": "geloescht",
+      "datei": "Datei",
+      "datein": "Dateien",
+      "speicherd": "speichert",
+      "rechner": "Rechner",
+      "ordner": "Ordner",
+      "pruefn": "pruefen",
+      "Hambug": "Hamburg",
+      "Leizpig": "Leipzig",
+      "Berln": "Berlin",
+      "Duesseldrof": "Duesseldorf"
+    }
+  }
+}

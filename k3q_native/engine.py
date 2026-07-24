@@ -13,6 +13,7 @@ import time
 from .accelerator import get_accelerator_info
 from .arena import ArenaTrace, FrontierArena
 from .bootstrap import bootstrap_answer, direct_simple_answer
+from .chat_control import ChatControl, ChatControlCandidate
 from .config import K3QNativeConfig
 from .crystal import CrystalGraph, build_crystal_from_messages, build_crystal_from_texts
 from .genome import CrystalGenome
@@ -51,7 +52,7 @@ _PROMPT_STOP_TERMS = {
     "bei", "mit", "und", "oder", "von", "zu", "im", "in",
     "am", "an", "auf", "aus", "zum", "zur",
     "korrigiere", "korrigieren", "korrigierten", "korrigierter", "verbessere",
-    "verbessern", "rechtschreibung", "grammatik", "ausgeben", "satz",
+    "verbessern", "rechtschreibung", "grammatik", "ausgeben",
     "nur", "ohne", "namen", "orte", "zahlen", "inhalt", "aendern", "ändern",
 }
 
@@ -99,6 +100,7 @@ class K3QNativeEngine:
     last_release_decision: Optional[CrystalReleaseDecision] = None
     self_improvement: Optional[SelfImprovementPlugin] = None
     last_self_improvement: Optional[SelfImprovementReport] = None
+    chat_control: Optional[ChatControl] = None
     _prompt_binding_cache_key: Optional[Tuple[int, ...]] = None
     _prompt_binding_literal_cache: Dict[str, str] = field(default_factory=dict)
     _prompt_binding_cache: Dict[str, str] = field(default_factory=dict)
@@ -131,6 +133,7 @@ class K3QNativeEngine:
         self.proof_cache = ProofCache(self.cfg.resolve(self.cfg.proof_cache_path), max_records=self.cfg.proof_cache_max_records)
         self.tachyon = TachyonReflexEngine(self.immune, self.reflexes, self.proof_cache)
         self.self_improvement = SelfImprovementPlugin(self.cfg)
+        self.chat_control = ChatControl(self.cfg.resolve(getattr(self.cfg, "chat_control_policy_path", "configs/chat_control_policy.json")))
         self.load_or_init()
 
     def _choose_device(self) -> str:
@@ -427,7 +430,7 @@ class K3QNativeEngine:
                 if any(known and known <= terms for known in selected_terms):
                     selected = [
                         existing
-                        for existing, known in zip(selected, selected_terms)
+                        for existing, known in zip(selected, selected_terms, strict=True)
                         if not (known and known <= terms)
                     ]
                     selected_terms = [known for known in selected_terms if not (known and known <= terms)]
@@ -639,14 +642,6 @@ class K3QNativeEngine:
         for key, completion, terms in candidates:
             if not terms:
                 continue
-            if self._native_output_quality_flags(
-                completion,
-                completion,
-                user_text=user_text,
-                witness_text=completion,
-                enforce_topic=False,
-            ):
-                continue
             if query_topic_terms:
                 candidate_topic = self._definition_topic(key)
                 candidate_topic_terms = self._content_terms(candidate_topic, min_len=2) if candidate_topic else []
@@ -666,6 +661,16 @@ class K3QNativeEngine:
             precision = related / max(1, len(query_terms))
             recall = related / max(1, len(terms))
             score = 0.0 if precision + recall <= 0 else 2.0 * precision * recall / (precision + recall)
+            if score <= best_score:
+                continue
+            if self._native_output_quality_flags(
+                completion,
+                completion,
+                user_text=user_text,
+                witness_text=completion,
+                enforce_topic=False,
+            ):
+                continue
             if score > best_score:
                 best_score = score
                 best_completion = completion
@@ -972,7 +977,8 @@ class K3QNativeEngine:
             if unique_ratio < 0.45:
                 flags.append("wortwiederholung")
         if len(words) >= 8:
-            trigrams = list(zip(words, words[1:], words[2:]))
+            # Sliding window: shifted slices intentionally have different lengths.
+            trigrams = list(zip(words, words[1:], words[2:], strict=False))
             if len(trigrams) != len(set(trigrams)):
                 flags.append("ngram-wiederholung")
         for flag in self._topic_alignment_flags(user_text, answer, witness_text=witness_text, enforce_topic=enforce_topic):
@@ -1174,6 +1180,57 @@ class K3QNativeEngine:
             report = tachyon_report
         return best_graph, memories, court_report, report, trace, genome, safety_report, tachyon_trace
 
+    def _chat_control_release(
+        self,
+        user_text: str,
+        candidate: ChatControlCandidate,
+        safety_report: SafetyReport,
+    ) -> Tuple[str, str, str, str, str]:
+        answer = candidate.answer
+        graph, release_report = self._build_release_crystal(
+            user_text,
+            answer,
+            witness_answer=answer,
+            witness_label="ChatControl-Zeuge",
+            flags=[],
+            candidate_label="ChatControl-Kandidat",
+        )
+        if self.cfg.output_filter_enabled:
+            output_safety = self.safety.inspect_output(answer)
+            if output_safety.findings:
+                safety_report.findings.extend(output_safety.findings)
+            if output_safety.blocked:
+                answer = self.safety.blocked_response(output_safety)
+        self.last_crystal = graph
+        self.last_report = release_report
+        self.last_arena_trace = None
+        self.last_genome = None
+        self.last_memory_court = None
+        self.last_tachyon_trace = None
+        self.last_safety = safety_report
+        self.last_release_decision = CrystalReleaseDecision(
+            answer,
+            answer,
+            f"chat-control-{candidate.intent}",
+            True,
+            [],
+            [
+                "Generischer ChatControl-Kandidat wurde vor teurer Inferenz freigegeben.",
+                *candidate.notes,
+            ],
+            release_report,
+            graph,
+        )
+        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "assistant", "content": answer})
+        return (
+            answer,
+            graph.summary(32),
+            release_report.as_markdown(),
+            "Tachyon/Arena uebersprungen: generischer ChatControl-Kandidat wurde freigegeben.",
+            safety_report.as_markdown(),
+        )
+
     def chat(self, user_text: str, max_new_bytes: Optional[int] = None, temperature: Optional[float] = None, force_bootstrap: bool = False, latency_mode: Optional[str] = None) -> Tuple[str, str, str, str, str]:
         pre_safety = self.safety.inspect_text(user_text, phase="input")
         self.last_release_decision = None
@@ -1187,6 +1244,34 @@ class K3QNativeEngine:
             self.messages.append({"role": "user", "content": user_text})
             self.messages.append({"role": "assistant", "content": answer})
             return answer, graph.summary(32), pre_safety.as_markdown(), "Tachyon/Arena übersprungen: lokale Safety-Policy hat vor der Inferenz blockiert.", pre_safety.as_markdown()
+
+        control_candidate: Optional[ChatControlCandidate] = None
+        if bool(getattr(self.cfg, "chat_control_enabled", True)) and self.chat_control is not None and not force_bootstrap:
+            control_candidate = self.chat_control.propose(user_text)
+            if control_candidate is not None and control_candidate.preemptive:
+                return self._chat_control_release(user_text, control_candidate, pre_safety)
+            if control_candidate is not None and control_candidate.intent == "unknown_definition":
+                bound_answer = self._prompt_binding_lookup(user_text) if self.trained_steps > 0 else None
+                if bound_answer:
+                    bound_flags = self._native_output_quality_flags(
+                        bound_answer,
+                        bound_answer,
+                        user_text=user_text,
+                        witness_text=bound_answer,
+                        enforce_topic=False,
+                    )
+                    if not bound_flags:
+                        return self._chat_control_release(
+                            user_text,
+                            ChatControlCandidate(
+                                "fast_definition_binding",
+                                bound_answer,
+                                confidence=0.86,
+                                notes=("fast-sft-definition-binding",),
+                            ),
+                            pre_safety,
+                        )
+                return self._chat_control_release(user_text, control_candidate, pre_safety)
 
         best_graph, memories, court_report, report, trace, genome, safety_report, tachyon_trace = self._build_frontier_state(user_text, latency_mode=latency_mode)
         self.last_crystal = best_graph
@@ -1249,6 +1334,8 @@ class K3QNativeEngine:
             if decision.released:
                 answer = decision.answer
             else:
+                if control_candidate is not None and not control_candidate.preemptive:
+                    return self._chat_control_release(user_text, control_candidate, safety_report)
                 answer = bootstrap_answer(user_text, best_graph, memories, report=report, arena_notes=trace.notes, genome=genome, safety=safety_report)
         elif bound_answer and not force_bootstrap:
             if release_enabled:

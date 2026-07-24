@@ -347,7 +347,7 @@ def iter_wiki_rows(lang: str, max_shards: int, revision: str) -> Iterator[tuple[
         source_index = 0
         for batch in parquet.iter_batches(batch_size=4096, columns=["title", "text", "url"]):
             table = batch.to_pydict()
-            for title, text, url in zip(table["title"], table["text"], table["url"]):
+            for title, text, url in zip(table["title"], table["text"], table["url"], strict=True):
                 yield file_name, clean_text(title), clean_text(text), clean_text(url), source_index
                 source_index += 1
 

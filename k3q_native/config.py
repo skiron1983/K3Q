@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
-import os
 from pathlib import Path
 import json
-import tempfile
+
+from .atomic_io import atomic_write_text
 
 
 @dataclass
@@ -52,6 +52,8 @@ class K3QNativeConfig:
     require_prompt_binding_for_native_chat: bool = True
     native_release_decoder_enabled: bool = True
     native_release_binding_threshold: float = 0.62
+    chat_control_enabled: bool = True
+    chat_control_policy_path: str = "configs/chat_control_policy.json"
     use_bootstrap_renderer_when_untrained: bool = True
     native_eval_loss_gate: float = 2.20
     native_eval_samples: int = 64
@@ -81,6 +83,8 @@ class K3QNativeConfig:
     crystal_cycles: int = 8
     training_crystal_slots: int = 128
     training_crystal_cycles: int = 2
+    training_max_seq_len: int = 384
+    training_eval_samples: int = 32
     memory_top_k: int = 5
     memory_max_records: int = 20000
     memory_decay: float = 0.0025
@@ -192,6 +196,9 @@ class K3QNativeConfig:
     release_autoeval_pass_rate_gate: float = 0.95
     release_stress_gate: float = 0.95
     release_prompt_gate: float = 0.95
+    release_prompt_known_gate: float = 0.95
+    release_prompt_paraphrase_gate: float = 0.95
+    release_prompt_novel_gate: float = 0.95
     release_smoke_gate: float = 0.95
     release_dialog_gate: float = 0.95
     release_knowledge_gate: float = 0.95
@@ -220,6 +227,13 @@ class K3QNativeConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
         valid = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
         obj = cls(**{k: v for k, v in data.items() if k in valid})
+        for migrated_gate in (
+            "release_prompt_known_gate",
+            "release_prompt_paraphrase_gate",
+            "release_prompt_novel_gate",
+        ):
+            if migrated_gate not in data:
+                setattr(obj, migrated_gate, obj.release_prompt_gate)
         obj.version = cls.version
         obj.project_name = cls.project_name
         obj.training_enabled = True
@@ -242,6 +256,8 @@ class K3QNativeConfig:
             "max_train_steps": 10_000_000,
             "training_crystal_slots": 2048,
             "training_crystal_cycles": 64,
+            "training_max_seq_len": 65536,
+            "training_eval_samples": 1_000_000,
         }.items():
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
@@ -301,26 +317,8 @@ class K3QNativeConfig:
     def save(self, path: str | Path) -> None:
         self.validate()
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         content = json.dumps(asdict(self), indent=2, ensure_ascii=False)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                dir=path.parent,
-                delete=False,
-            ) as handle:
-                tmp_path = Path(handle.name)
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, path)
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+        atomic_write_text(path, content)
 
     def resolve(self, p: str | Path) -> Path:
         p = Path(p)

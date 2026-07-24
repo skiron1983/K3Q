@@ -17,6 +17,7 @@ from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import Dataset, DataLoader
 
 from .accelerator import get_accelerator_info
+from .atomic_io import atomic_write_text
 from .config import K3QNativeConfig
 from .crystal import build_crystal_from_texts
 from .memory import CrystalMemoryStore
@@ -24,6 +25,7 @@ from .genome import export_genome_pack
 from .model import FractalCrystalLM, load_checkpoint, load_optimizer_state, save_checkpoint
 from .tokenizer import ByteTokenizer
 from .policy import SafetyPolicy
+from .log import logger
 
 SUPPORTED_SUFFIXES = {
     ".txt", ".md", ".jsonl", ".json", ".csv", ".py", ".js", ".ts", ".html", ".css", ".rs", ".go", ".java", ".cpp", ".c", ".h", ".yaml", ".yml"
@@ -423,6 +425,7 @@ def reset_learned_state(cfg: K3QNativeConfig, include_replay: bool = True, inclu
                 p.unlink()
                 removed.append(str(p))
         except Exception:
+            logger.warning("reset_learned_state: failed to remove target %r", t, exc_info=True)
             pass
     dirs = []
     if include_replay:
@@ -439,6 +442,7 @@ def reset_learned_state(cfg: K3QNativeConfig, include_replay: bool = True, inclu
                 shutil.rmtree(p)
                 removed.append(str(p))
         except Exception:
+            logger.warning("reset_learned_state: failed to remove directory %r", d, exc_info=True)
             pass
     cfg.ensure_dirs()
     return {"removed": removed, "skipped_outside_root": skipped, "count": len(removed), "include_replay": include_replay, "include_autoeval": include_autoeval}
@@ -503,6 +507,7 @@ def extract_texts_from_file(path: Path) -> List[str]:
             try:
                 obj = json.loads(line)
             except Exception:
+                logger.warning("extract_texts_from_file: invalid JSONL line in %s", path, exc_info=True)
                 txt = line.strip()
                 if txt:
                     texts.append(txt)
@@ -546,6 +551,7 @@ def extract_texts_from_file(path: Path) -> List[str]:
             try:
                 item = json.loads(line)
             except Exception:
+                logger.warning("extract_texts_from_file: invalid JSONL-style line in JSON file %s", path, exc_info=True)
                 continue
             if isinstance(item, dict):
                 line_texts.extend(_extract_sft_from_object(item))
@@ -582,6 +588,7 @@ def extract_texts_from_file(path: Path) -> List[str]:
                         if sample:
                             texts.append(sample)
         except Exception:
+            logger.warning("extract_texts_from_file: CSV parse failed for %s; falling back to plain text", path, exc_info=True)
             return split_plain_training_text(read_text_file(path))
         return texts
     if suffix in {".txt", ".md"}:
@@ -633,12 +640,12 @@ def collect_chunks(paths: Iterable[Path]) -> List[str]:
 
 
 def _sample_records_to_jsonl(samples: List[str], path: Path, source: str = "training") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        for text in samples:
-            text = (text or "").strip()
-            if text:
-                f.write(json.dumps({"text": text, "source": source, "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False) + "\n")
+    lines = []
+    for text in samples:
+        text = (text or "").strip()
+        if text:
+            lines.append(json.dumps({"text": text, "source": source, "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False))
+    atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
 def _load_jsonl_texts(path: Path) -> List[str]:
@@ -655,6 +662,7 @@ def _load_jsonl_texts(path: Path) -> List[str]:
             else:
                 texts.append(str(obj))
         except Exception:
+            logger.warning("_load_jsonl_texts: invalid JSON line in %s; using raw line", path, exc_info=True)
             texts.append(line.strip())
     return [t.strip() for t in texts if len(t.strip()) > 3]
 
@@ -723,6 +731,7 @@ def _next_replay_train_dir(cfg: K3QNativeConfig) -> Path:
         try:
             max_n = max(max_n, int(d.name.split("_", 1)[1]))
         except Exception:
+            logger.warning("_next_replay_train_dir: invalid replay directory name %s", d, exc_info=True)
             continue
     return base / f"train_{max_n + 1}"
 
@@ -758,7 +767,7 @@ def create_replay_shards_from_last_new(cfg: K3QNativeConfig, consume: bool = Tru
         "source_last_new_samples": str(last_path),
         "note": "Future trainings add random replay samples equal to replay_mix_ratio * new sample count.",
     }
-    (train_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(train_dir / "manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
     if consume:
         try:
             last_path.unlink()
@@ -964,6 +973,13 @@ class K3QCrystalDataset(Dataset):
     def __len__(self) -> int:
         return max(0, len(self.texts))
 
+    def _max_sequence_len(self) -> int:
+        configured = int(getattr(self.cfg, "training_max_seq_len", 0) or 0)
+        runtime_max = max(2, int(self.cfg.max_seq_len))
+        if configured <= 0:
+            return runtime_max
+        return max(2, min(runtime_max, configured))
+
     def _wrap_text(self, text: str) -> str:
         raw = (text or "").strip()
         # If the sample is already a clean chat/SFT sequence, do not wrap it again.
@@ -1004,7 +1020,7 @@ class K3QCrystalDataset(Dataset):
         raw = self.texts[idx % len(self.texts)]
         text = self._wrap_text(raw)
         ids = self.tokenizer.encode(text, add_bos=True, add_eos=True)
-        max_len = int(self.cfg.max_seq_len)
+        max_len = self._max_sequence_len()
         target_mask = _assistant_target_mask(text)
         target_weights = _assistant_target_weights(
             text,
@@ -1100,6 +1116,7 @@ def read_training_status(cfg: K3QNativeConfig) -> Dict[str, Any]:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
+        logger.warning("read_training_status: failed to read %s", path, exc_info=True)
         return {"state": "unknown", "trained_steps": 0, "message": "Status konnte nicht gelesen werden."}
 
 
@@ -1109,7 +1126,7 @@ def _write_status(cfg: K3QNativeConfig, **data: Any) -> None:
     old = read_training_status(cfg)
     old.update(data)
     old["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    path.write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(path, json.dumps(old, indent=2, ensure_ascii=False))
 
 
 def _append_log(cfg: K3QNativeConfig, **data: Any) -> None:
@@ -1138,12 +1155,14 @@ def _load_or_new_model(cfg: K3QNativeConfig, device: str) -> tuple[FractalCrysta
             model, meta = load_checkpoint(ckpt, cfg, map_location=device)
             return model.to(device), meta
         except Exception as exc:
+            logger.exception("_load_or_new_model: checkpoint load failed for %s", ckpt)
             backup = ckpt.with_suffix(ckpt.suffix + f".failed_load_{int(time.time())}.bak")
             backup_msg = ""
             try:
                 shutil.copy2(ckpt, backup)
                 backup_msg = str(backup)
             except Exception as backup_exc:
+                logger.warning("_load_or_new_model: checkpoint backup failed for %s", ckpt, exc_info=True)
                 backup_msg = f"Backup fehlgeschlagen: {backup_exc}"
             return FractalCrystalLM(cfg).to(device), {
                 "trained_steps": 0,
@@ -1167,7 +1186,7 @@ def _eval_indices(size: int, limit: int) -> List[int]:
 def _mini_eval_loss(model: FractalCrystalLM, dataset: K3QCrystalDataset, cfg: K3QNativeConfig, device: str, limit: Optional[int] = None) -> float:
     if len(dataset) == 0:
         return 0.0
-    sample_limit = int(limit or getattr(cfg, "native_eval_samples", 64) or 64)
+    sample_limit = int(limit or getattr(cfg, "training_eval_samples", 0) or getattr(cfg, "native_eval_samples", 64) or 64)
     indices = _eval_indices(len(dataset), sample_limit)
     if not indices:
         return 0.0

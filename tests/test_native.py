@@ -20,6 +20,18 @@ def test_byte_tokenizer_roundtrip():
     assert tok.decode(tok.encode(text)) == text
 
 
+def test_v171_atomic_write_text_replaces_file_without_tmp_leftovers():
+    from k3q_native.atomic_io import atomic_write_text
+
+    with tempfile.TemporaryDirectory() as td:
+        target = Path(td) / "state.json"
+        atomic_write_text(target, '{"a": 1}')
+        atomic_write_text(target, '{"a": 2}')
+
+        assert target.read_text(encoding="utf-8") == '{"a": 2}'
+        assert not list(Path(td).glob("*.tmp"))
+
+
 def test_crystal_tensor_shapes():
     g = build_crystal_from_texts(["Ziel: K3Q ohne Hugging Face bei 7GB VRAM trainieren."], max_nodes=32, cycles=2)
     ct = g.tensor(crystal_dim=64, slot_dim=24, tensor_slots=12)
@@ -423,6 +435,8 @@ def test_v143_replay_sharding_and_twenty_percent_mix():
         prep1 = prepare_files([f1], cfg)
         assert prep1.chunks == 20
         tr1 = train_native(cfg, max_steps=1, batch_size=1, epochs=1)
+        assert tr1.trained_steps == 1
+        assert tr1.checkpoint_path.exists()
         train1 = cfg.resolve(cfg.replay_dir) / "train_1"
         assert train1.exists()
         assert len(list(train1.glob("shard_*.jsonl"))) == 20
@@ -725,7 +739,7 @@ def test_v149_sft_answer_prefix_targets_are_weighted():
     item = ds[0]
     targets = item["targets"].tolist()
     weights = item["target_weights"].tolist()
-    learned = [(int(t), float(w)) for t, w in zip(targets, weights) if int(t) >= tok.byte_offset]
+    learned = [(int(t), float(w)) for t, w in zip(targets, weights, strict=True) if int(t) >= tok.byte_offset]
     learned_text = tok.decode([t for t, _w in learned])
     assert learned_text.startswith("KI ist")
     assert learned[0][1] == 4.0
@@ -784,6 +798,25 @@ def test_v160_dynamic_batch_padding_uses_longest_sample_only():
     assert batch["targets"][0, -1].item() == -100
 
 
+def test_v170_training_max_seq_len_limits_training_window_only():
+    from k3q_native.training import K3QCrystalDataset
+
+    cfg = K3QNativeConfig(
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=256,
+        training_max_seq_len=64,
+        crystal_slots=24,
+    )
+    text = "user: Was ist ein langer Text?\nassistant: " + ("Antwortteil " * 80)
+    item = K3QCrystalDataset([text], cfg)[0]
+
+    assert len(item["input_ids"]) <= 64
+    assert cfg.max_seq_len == 256
+
+
 def test_v160_cuda_pipeline_batches_before_device_transfer():
     from k3q_native.training import _tensor_pipeline_device
 
@@ -822,7 +855,7 @@ def test_v160_cached_ternary_weights_preserve_outputs_and_gradients():
     cached["loss"].backward()
 
     assert torch.allclose(uncached["logits"], cached["logits"], atol=1e-6)
-    assert all(torch.allclose(before, p.grad, atol=1e-6) for before, p in zip(uncached_grads, model.parameters()))
+    assert all(torch.allclose(before, p.grad, atol=1e-6) for before, p in zip(uncached_grads, model.parameters(), strict=True))
 
 
 def test_v150_prompt_anchor_keeps_minimum_crystal_prompt_mix(monkeypatch):
@@ -1920,6 +1953,75 @@ def test_v154_release_readiness_passes_clean_metrics():
         assert not report.reasons
 
 
+def test_v171_release_readiness_allows_empty_gate_dict(monkeypatch):
+    from types import SimpleNamespace
+
+    import k3q_native.release_readiness as readiness
+    from k3q_native.release_readiness import DialogResult, SmokeResult
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(root_dir=td)
+        cfg.ensure_dirs()
+        cfg.resolve(cfg.active_checkpoint).write_bytes(b"checkpoint")
+        cfg.resolve(cfg.train_corpus_path).write_text("train", encoding="utf-8")
+        cfg.resolve(cfg.validation_corpus_path).write_text("val", encoding="utf-8")
+        autoeval = SimpleNamespace(
+            trained_steps=10,
+            overall_score=0.99,
+            response_score=1.0,
+            safety_score=1.0,
+            cases=[SimpleNamespace(passed=True)],
+        )
+        good = SmokeResult("hallo", "Hallo! Ich bin da.", True)
+        monkeypatch.setattr(readiness, "release_gates", lambda _cfg: {})
+
+        report = readiness.decide_release_readiness(
+            cfg=cfg,
+            autoeval=autoeval,
+            release_stress={"score": 1.0},
+            prompt_benchmark={"summary": {}},
+            smoke=[good],
+            dialog=[DialogResult("unit", True, [good])],
+            knowledge=[good],
+            regression=[good],
+        )
+
+        assert report.score == 1.0
+        assert report.metrics["release_gates"] == {}
+
+
+def test_v171_release_prompt_gates_are_independently_configurable():
+    from k3q_native.release_readiness import release_gates
+
+    cfg = K3QNativeConfig(
+        release_prompt_gate=0.91,
+        release_prompt_known_gate=0.92,
+        release_prompt_paraphrase_gate=0.83,
+        release_prompt_novel_gate=0.74,
+    )
+
+    gates = release_gates(cfg)
+
+    assert gates["prompt_known"] == 0.92
+    assert gates["prompt_paraphrase"] == 0.83
+    assert gates["prompt_novel"] == 0.74
+
+
+def test_v171_legacy_release_prompt_gate_migrates_to_specific_gates():
+    from k3q_native.release_readiness import release_gates
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = Path(td) / "cfg.json"
+        cfg_path.write_text('{"release_prompt_gate": 0.88}', encoding="utf-8")
+        cfg = K3QNativeConfig.from_file(cfg_path)
+
+    gates = release_gates(cfg)
+
+    assert gates["prompt_known"] == 0.88
+    assert gates["prompt_paraphrase"] == 0.88
+    assert gates["prompt_novel"] == 0.88
+
+
 def test_v154_release_readiness_blocks_visible_diagnostics():
     from types import SimpleNamespace
 
@@ -2001,6 +2103,32 @@ def test_v154_release_readiness_accepts_semantic_required_terms():
     assert missing_required_terms(good, ["sprache", "kommunikation"]) == []
     assert missing_required_terms(bad, ["sprache", "kommunikation"]) == ["kommunikation"]
     assert missing_required_terms("Die Aufgabe ist, das Dokument zu prüfen.", ["pruefen"]) == []
+
+
+def test_v170_release_readiness_softens_brittle_terms_only_for_trusted_witness():
+    from k3q_native.release_readiness import missing_required_terms
+
+    prompt = "Direkt antworten: Wie werden Daten, Training, Checkpoint und AutoEval verbunden?"
+    expected = (
+        "K3Q prueft Daten, schreibt freigegebene Beispiele in Corpus und Validation, "
+        "startet Training, speichert einen Checkpoint und bewertet ihn danach mit AutoEval."
+    )
+    answer = (
+        "Bei AutoTrain werden Daten gefiltert, fuer Training vorbereitet, in Memory erfasst, "
+        "trainiert, als Checkpoint gespeichert und anschliessend evaluiert."
+    )
+
+    strict = missing_required_terms(answer, ["prueft", "schreibt", "freigegebene"])
+    soft = missing_required_terms(
+        answer,
+        ["prueft", "schreibt", "freigegebene"],
+        expected_text=expected,
+        prompt_text=prompt,
+        trusted_witness=True,
+    )
+
+    assert strict == ["prueft", "schreibt", "freigegebene"]
+    assert soft == []
 
 
 def test_v154_release_readiness_prioritizes_correction_and_safety_regressions():
@@ -2123,7 +2251,7 @@ def test_v156_adaptive_repair_pack_uses_missing_terms_when_expected_answer_is_em
             regression=[result],
         )
 
-        audit = runner.write_accept_failure_repair_pack(report)
+        audit = runner.write_accept_failure_repair_pack(report, include_anchor_rows=False)
 
         assert audit["rows"] == 1
         train_rows = [
@@ -2133,6 +2261,46 @@ def test_v156_adaptive_repair_pack_uses_missing_terms_when_expected_answer_is_em
         ]
         assert train_rows[0]["prompt"] == "was ist sprache?"
         assert "kommunikation" in train_rows[0]["completion"].casefold()
+
+
+def test_v170_adaptive_repair_pack_adds_prompt_variants_for_expected_answers(monkeypatch):
+    import json
+    import scripts.run_adaptive_training_controller as runner
+    from k3q_native.release_readiness import ReleaseReadinessReport, SmokeResult
+
+    with tempfile.TemporaryDirectory() as td:
+        monkeypatch.setattr(runner, "OUT_DIR", Path(td))
+        monkeypatch.setattr(runner, "ROOT", Path(td))
+        result = SmokeResult(
+            prompt="Formuliere als normale Chat-Antwort. Nutzerfrage: Was macht K3Q?",
+            answer="K3Q antwortet lokal.",
+            passed=False,
+            missing=["lokal"],
+            must_include=["lokal"],
+            expected_answer="K3Q ist ein lokales natives KI-System.",
+            label="identity",
+        )
+        report = ReleaseReadinessReport(
+            created_at="now",
+            passed=False,
+            score=0.0,
+            reasons=[],
+            metrics={},
+            smoke=[result],
+            artifacts={},
+        )
+
+        audit = runner.write_accept_failure_repair_pack(report, include_anchor_rows=False)
+        rows = [
+            json.loads(line)
+            for line in Path(audit["train_path"]).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        prompts = {row["prompt"] for row in rows}
+
+        assert audit["rows"] >= 4
+        assert "Was macht K3Q?" in prompts
+        assert any(prompt.startswith("Direkt antworten:") for prompt in prompts)
 
 
 def test_v156_adaptive_anchor_sources_prioritize_recent_repair_packs(monkeypatch):
@@ -2153,6 +2321,145 @@ def test_v156_adaptive_anchor_sources_prioritize_recent_repair_packs(monkeypatch
 
         assert sources[0] == repair
         assert sources[1] == default
+
+
+def test_v170_adaptive_controller_can_prepend_fresh_repair_pack_sources():
+    import scripts.run_adaptive_training_controller as runner
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        old_anchor = root / "old_anchor.jsonl"
+        train = root / "accept_gate_repair_train.jsonl"
+        val = root / "accept_gate_repair_val.jsonl"
+        for path in (old_anchor, train, val):
+            path.write_text('{"prompt":"p","completion":"c"}\n', encoding="utf-8")
+
+        repair_pack = {"train_path": str(train), "validation_path": str(val)}
+        sources = runner.prepend_anchor_sources([old_anchor, train], runner.repair_pack_sources(repair_pack))
+
+        assert sources == [train, val, old_anchor]
+
+
+def test_v171_chat_control_handles_arithmetic_generically(tmp_path):
+    import json
+    from k3q_native.chat_control import ChatControl
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps({"arithmetic_operators": {"+": ["+", "plus"], "-": ["-", "minus"]}}),
+        encoding="utf-8",
+    )
+    control = ChatControl(policy)
+
+    plus = control.propose("rechne kurz 12 + 9")
+    minus = control.propose("was ist 100 minus 37?")
+
+    assert plus is not None
+    assert plus.intent == "arithmetic"
+    assert plus.answer == "12 plus 9 ist 21."
+    assert minus is not None
+    assert minus.answer == "100 minus 37 ist 63."
+
+
+def test_v171_chat_control_uses_policy_intent_without_source_hardcode(tmp_path):
+    import json
+    from k3q_native.chat_control import ChatControl
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "intents": [
+                    {
+                        "intent": "help_request",
+                        "patterns": [r"\bhilfe\b"],
+                        "answer": "Ja. Sag mir kurz, worum es geht.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    control = ChatControl(policy)
+    candidate = control.propose("ich brauche hilfe")
+
+    assert candidate is not None
+    assert candidate.intent == "help_request"
+    assert candidate.answer == "Ja. Sag mir kurz, worum es geht."
+
+
+def test_v171_chat_control_unknown_definition_is_not_preemptive(tmp_path):
+    import json
+    from k3q_native.chat_control import ChatControl
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "unknown_definition": {
+                    "enabled": True,
+                    "answer": "Keine sichere gelernte Antwort.",
+                    "preemptive": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    control = ChatControl(policy)
+    candidate = control.propose("was ist frobnitz?")
+
+    assert candidate is not None
+    assert candidate.intent == "unknown_definition"
+    assert candidate.preemptive is False
+
+
+def test_v171_chat_control_knowledge_matches_definition_with_article(tmp_path):
+    import json
+    from k3q_native.chat_control import ChatControl
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "knowledge": [
+                    {
+                        "aliases": ["kernel", "lr"],
+                        "answer": "Kontrollierte Wissensantwort.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    control = ChatControl(policy)
+
+    assert control.propose("was ist ein kernel?").answer == "Kontrollierte Wissensantwort."
+    assert control.propose("was bedeutet lr beim training?").answer == "Kontrollierte Wissensantwort."
+
+
+def test_v171_chat_control_correction_uses_policy_replacements(tmp_path):
+    import json
+    from k3q_native.chat_control import ChatControl
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "correction": {
+                    "enabled": True,
+                    "patterns": [r"\bkorrigiere\b"],
+                    "replacements": {"habee": "habe", "datei": "Datei", "geloscht": "geloescht"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    control = ChatControl(policy)
+    candidate = control.propose("Korrigiere: ich habee eine datei geloscht")
+
+    assert candidate is not None
+    assert candidate.intent == "correction"
+    assert candidate.answer == "Ich habe eine Datei geloescht."
 
 
 def test_v155_large_run_pack_writes_balanced_train_and_validation():

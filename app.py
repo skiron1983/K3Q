@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from k3q_native.config import K3QNativeConfig
 from k3q_native.engine import K3QNativeEngine
+from k3q_native.log import logger
 from k3q_native.training import prepare_files, export_training_pack, auto_prepare_and_train, read_training_status, inspect_training_files, reset_learned_state
 from k3q_native.evals import run_local_evals
 from k3q_native.autoeval import run_auto_evaluation, read_latest_autoeval
@@ -74,6 +75,7 @@ engine = K3QNativeEngine(cfg)
 ENGINE_LOCK = threading.RLock()
 SELF_IMPROVEMENT_STOP = threading.Event()
 SELF_IMPROVEMENT_THREAD: threading.Thread | None = None
+SELF_IMPROVEMENT_THREAD_LOCK = threading.Lock()
 
 
 def _paths(files) -> List[Path]:
@@ -95,6 +97,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
+        logger.warning("_read_json: failed to read %s", path, exc_info=True)
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -128,7 +131,7 @@ def _copy_training_uploads(paths: list[Path]) -> tuple[list[Path], Path]:
 def _pid_running(pid: object) -> bool:
     try:
         pid_i = int(pid or 0)
-    except Exception:
+    except (TypeError, ValueError):
         return False
     if pid_i <= 0:
         return False
@@ -142,6 +145,7 @@ def _pid_running(pid: object) -> bool:
             )
             return str(pid_i) in (proc.stdout or "")
         except Exception:
+            logger.warning("_pid_running: tasklist probe failed for pid %s", pid_i, exc_info=True)
             return False
     try:
         os.kill(pid_i, 0)
@@ -173,6 +177,7 @@ def _training_processes_active() -> bool:
         )
         return bool((proc.stdout or "").strip())
     except Exception:
+        logger.warning("_training_processes_active: process scan failed; falling back to active UI pid", exc_info=True)
         active = _read_json(ACTIVE_UI_RUN_PATH)
         return _pid_running(active.get("pid"))
 
@@ -199,7 +204,7 @@ def _timestamp_value(value: object) -> float:
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
             return time.mktime(time.strptime(text[:19], fmt))
-        except Exception:
+        except ValueError:
             continue
     return 0.0
 
@@ -514,6 +519,7 @@ def build_large_run_preflight():
     try:
         md = path.read_text(encoding="utf-8")
     except Exception:
+        logger.warning("build_large_run_preflight: failed to read %s; returning JSON report", path, exc_info=True)
         md = json.dumps(report, indent=2, ensure_ascii=False)
     return md
 
@@ -994,23 +1000,41 @@ def _self_improvement_loop() -> None:
                             max_items=int(getattr(cfg, "self_improvement_max_queue_items_per_cycle", 1) or 1)
                         )
         except Exception:
+            logger.exception("_self_improvement_loop: idle tick failed")
             pass
         SELF_IMPROVEMENT_STOP.wait(interval)
 
 
-def start_self_improvement_loop():
+def _start_self_improvement_loop_locked():
     global SELF_IMPROVEMENT_THREAD
-    if SELF_IMPROVEMENT_THREAD is not None and SELF_IMPROVEMENT_THREAD.is_alive():
-        return "Idle-Loop läuft bereits.\n\n" + engine.self_improvement_status_markdown()
-    SELF_IMPROVEMENT_STOP.clear()
-    SELF_IMPROVEMENT_THREAD = threading.Thread(target=_self_improvement_loop, name="k3q-self-improvement-plugin", daemon=True)
-    SELF_IMPROVEMENT_THREAD.start()
+    with SELF_IMPROVEMENT_THREAD_LOCK:
+        if SELF_IMPROVEMENT_THREAD is not None and SELF_IMPROVEMENT_THREAD.is_alive():
+            return "Idle-Loop laeuft bereits.\n\n" + engine.self_improvement_status_markdown()
+        SELF_IMPROVEMENT_STOP.clear()
+        SELF_IMPROVEMENT_THREAD = threading.Thread(target=_self_improvement_loop, name="k3q-self-improvement-plugin", daemon=True)
+        SELF_IMPROVEMENT_THREAD.start()
     return "Idle-Loop gestartet.\n\n" + engine.self_improvement_status_markdown()
 
 
-def stop_self_improvement_loop():
+def _stop_self_improvement_loop_joined():
+    global SELF_IMPROVEMENT_THREAD
     SELF_IMPROVEMENT_STOP.set()
+    with SELF_IMPROVEMENT_THREAD_LOCK:
+        thread = SELF_IMPROVEMENT_THREAD
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=2.0)
+    with SELF_IMPROVEMENT_THREAD_LOCK:
+        if SELF_IMPROVEMENT_THREAD is thread and (thread is None or not thread.is_alive()):
+            SELF_IMPROVEMENT_THREAD = None
     return "Idle-Loop gestoppt.\n\n" + engine.self_improvement_status_markdown()
+
+
+def start_self_improvement_loop():
+    return _start_self_improvement_loop_locked()
+
+
+def stop_self_improvement_loop():
+    return _stop_self_improvement_loop_joined()
 
 
 CSS = """

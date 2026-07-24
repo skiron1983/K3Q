@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 
-from overfit_sanity_run import CONFIG, DATASET, LATEST, LATEST_MD, OUT_DIR, STATUS, load_pairs, native_answer, write_status
+from overfit_sanity_run import CONFIG, DATASET, LATEST, LATEST_MD, OUT_DIR, load_pairs, native_answer, write_status
 from k3q_native.config import K3QNativeConfig
 from k3q_native.engine import K3QNativeEngine
 from k3q_native.training import train_native

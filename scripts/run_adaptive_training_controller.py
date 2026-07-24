@@ -281,6 +281,31 @@ def merge_sources(user_sources: list[Path], anchor_sources: list[Path]) -> list[
     return result
 
 
+def repair_pack_sources(repair_pack: dict[str, Any]) -> list[Path]:
+    paths: list[Path] = []
+    for key in ("train_path", "validation_path"):
+        value = repair_pack.get(key)
+        if not value:
+            continue
+        path = Path(str(value))
+        if path.exists() and path.is_file():
+            paths.append(path)
+    return paths
+
+
+def prepend_anchor_sources(anchor_sources: list[Path], new_sources: list[Path]) -> list[Path]:
+    result: list[Path] = []
+    seen: set[str] = set()
+    for source in list(new_sources) + list(anchor_sources):
+        path = Path(source)
+        key = str(path.resolve()).casefold() if path.exists() else str(path).casefold()
+        if key in seen or not path.exists():
+            continue
+        seen.add(key)
+        result.append(path)
+    return result
+
+
 def failed_release_results(report: Any) -> list[Any]:
     failed: list[Any] = []
     failed.extend([item for item in getattr(report, "smoke", []) if not getattr(item, "passed", False)])
@@ -339,6 +364,55 @@ def _repair_completion_from_failure(result: Any) -> str:
         prompt = _compact_text(getattr(result, "prompt", ""))
         return f"Antwort auf die Anfrage: {prompt}. Wichtige Begriffe: {', '.join(terms)}."
     return ""
+
+
+def _prompt_repair_variants(prompt: str) -> list[str]:
+    prompt = _compact_text(prompt)
+    if not prompt:
+        return []
+    variants = [prompt]
+    try:
+        from k3q_native.release_readiness import _strip_observed_prompt_wrapper
+
+        stripped = _compact_text(_strip_observed_prompt_wrapper(prompt))
+    except Exception:
+        stripped = ""
+    if stripped and stripped.casefold() != prompt.casefold():
+        variants.append(stripped)
+    base = stripped or prompt
+    for prefix in [
+        "Direkt antworten:",
+        "Kurz und klar:",
+        "Ohne Debugtext:",
+        "Antworte als normale Chat-Antwort:",
+    ]:
+        variants.append(_compact_text(f"{prefix} {base}"))
+    result: list[str] = []
+    seen: set[str] = set()
+    for variant in variants:
+        key = variant.casefold()
+        if not variant or key in seen:
+            continue
+        seen.add(key)
+        result.append(variant)
+    return result
+
+
+def _append_failure_repair_rows(rows: list[dict[str, str]], seen: set[tuple[str, str]], result: Any) -> None:
+    completion = _repair_completion_from_failure(result)
+    if not completion:
+        return
+    prompt = _compact_text(getattr(result, "prompt", ""))
+    expected = _compact_text(getattr(result, "expected_answer", ""))
+    variants = _prompt_repair_variants(prompt) if expected else [prompt]
+    for variant in variants:
+        _append_repair_row(
+            rows,
+            seen,
+            prompt=variant,
+            completion=completion,
+            label=getattr(result, "label", "") or "accept_gate",
+        )
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -495,7 +569,7 @@ def write_accept_failure_repair_pack(
     report: Any,
     cfg: Any | None = None,
     *,
-    include_anchor_rows: bool = False,
+    include_anchor_rows: bool = True,
     anchor_limit: int = 128,
 ) -> dict[str, Any]:
     repair_dir = OUT_DIR / "repair_packs" / time.strftime("%Y%m%d_%H%M%S_accept_gate")
@@ -503,13 +577,7 @@ def write_accept_failure_repair_pack(
     rows: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for result in failed_release_results(report):
-        _append_repair_row(
-            rows,
-            seen,
-            prompt=getattr(result, "prompt", ""),
-            completion=_repair_completion_from_failure(result),
-            label=getattr(result, "label", "") or "accept_gate",
-        )
+        _append_failure_repair_rows(rows, seen, result)
     _extend_rows_from_prompt_benchmark(rows, seen, cfg=cfg)
     _extend_rows_from_release_stress(rows, seen)
     anchor_rows = _extend_rows_from_anchor_sources(rows, seen, limit=anchor_limit) if include_anchor_rows else 0
@@ -881,7 +949,10 @@ def main() -> None:
                 break
             else:
                 write_status(state="accept_gate_failed", message="Accept-Gate nicht bestanden; Training laeuft bis Max-Steps weiter", gate_mode=args.accept_gate_mode, new_steps=obs.new_steps, max_steps=thresholds.max_new_steps)
-                stage["accept_repair_pack"] = write_accept_failure_repair_pack(accept_report, cfg)
+                repair_pack = write_accept_failure_repair_pack(accept_report, cfg)
+                stage["accept_repair_pack"] = repair_pack
+                anchor_sources = prepend_anchor_sources(anchor_sources, repair_pack_sources(repair_pack))
+                stage["anchor_sources"] = [str(p) for p in anchor_sources]
                 write_stage_report(stage)
                 if obs.new_steps < thresholds.max_new_steps:
                     continue

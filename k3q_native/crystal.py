@@ -148,7 +148,7 @@ class CrystalGraph:
             node_terms = [set(split_terms(n.text)) for n in self.nodes]
             node_has_neg = [bool(node_terms[i] & NEGATORS) for i in range(len(self.nodes))]
 
-            for term, idxs in buckets.items():
+            for _term, idxs in buckets.items():
                 if len(idxs) < 2:
                     continue
                 idxs = sorted(idxs, key=lambda i: self.nodes[i].energy, reverse=True)[:pair_cap_per_term]
@@ -160,7 +160,7 @@ class CrystalGraph:
                         if node_has_neg[i] != node_has_neg[j]:
                             conflict[key] = conflict.get(key, 0) + 1
 
-            for i, n in enumerate(self.nodes):
+            for _i, n in enumerate(self.nodes):
                 if n.role in {"ziel", "constraint"}:
                     n.importance = min(1.0, n.importance + 0.025)
                 if n.role == "prüfung":

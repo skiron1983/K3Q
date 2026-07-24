@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import os
 from pathlib import Path
-import tempfile
 from typing import Dict, List, Mapping, Optional, Tuple
 
 import torch
@@ -11,6 +9,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from .config import K3QNativeConfig
+from .atomic_io import atomic_write_path
 
 
 class TernaryLinear(nn.Module):
@@ -540,17 +539,8 @@ def save_checkpoint(
         payload["optimizer_state"] = optimizer_state
     # Never expose a half-written active checkpoint. A process interruption or a
     # full disk used to leave the only checkpoint unreadable.
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False
-        ) as handle:
-            tmp_path = Path(handle.name)
+    with atomic_write_path(path) as tmp_path:
         torch.save(payload, tmp_path)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
 
 
 _CHECKPOINT_INT_LIMITS = {

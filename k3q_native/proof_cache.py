@@ -6,6 +6,7 @@ import json
 import time
 from typing import Dict, List
 
+from .atomic_io import atomic_write_text
 from .crystal import CrystalGraph, split_terms, stable_hash
 
 
@@ -50,9 +51,8 @@ class ProofCache:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         stamps = sorted(self.stamps.values(), key=lambda s: (s.uses, s.confidence, s.updated_at), reverse=True)[: self.max_records]
-        with self.path.open("w", encoding="utf-8") as f:
-            for st in stamps:
-                f.write(json.dumps(asdict(st), ensure_ascii=False) + "\n")
+        content = "".join(json.dumps(asdict(st), ensure_ascii=False) + "\n" for st in stamps)
+        atomic_write_text(self.path, content)
 
     def apply_to_graph(self, graph: CrystalGraph, max_hits: int = 8) -> List[str]:
         notes: List[str] = []

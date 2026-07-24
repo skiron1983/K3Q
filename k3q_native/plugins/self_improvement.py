@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from ..atomic_io import atomic_write_text
 from ..config import K3QNativeConfig
 from ..crystal import CrystalGraph, build_crystal_from_texts, split_terms
 from ..training import load_validation_texts, train_native
@@ -813,8 +814,7 @@ class SelfImprovementPlugin:
             }
         result["areas"].setdefault("coding", {"score": None, "cases": 0, "status": "unknown"})
         result["areas"].setdefault("knowledge", {"score": None, "cases": 0, "status": "unknown"})
-        self.benchmark_path.parent.mkdir(parents=True, exist_ok=True)
-        self.benchmark_path.write_text(json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        atomic_write_text(self.benchmark_path, json.dumps(result, indent=2, ensure_ascii=False, sort_keys=True))
         lines = ["# SelfImprovement Selbstmodell-Benchmark", f"- Datei: `{self.benchmark_path}`"]
         if "overall_score" in result:
             lines.append(f"- AutoEval Gesamt: `{float(result['overall_score']):.3f}`")
@@ -1040,13 +1040,7 @@ class SelfImprovementPlugin:
 
     def _save_state(self) -> None:
         """Persist reward learning without leaving a partially written state."""
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp_path.write_text(
-            json.dumps(self.state, indent=2, ensure_ascii=False, sort_keys=True),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.state_path)
+        atomic_write_text(self.state_path, json.dumps(self.state, indent=2, ensure_ascii=False, sort_keys=True))
 
     def _load_trainable_candidates(self) -> tuple[List[Dict[str, Any]], List[str]]:
         processed = set(str(x) for x in self.state.get("processed_candidate_ids", []) if x)
@@ -1106,11 +1100,8 @@ class SelfImprovementPlugin:
         return {"id": cid, "text": text, "raw": obj}, ""
 
     def _write_training_rows(self, path: Path, rows: Iterable[Dict[str, Any]]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8", newline="\n") as handle:
-            for row in rows:
-                handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True))
-                handle.write("\n")
+        content = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
+        atomic_write_text(path, content)
 
     def _checkpoint_eval_loss(self, path: Path) -> Optional[float]:
         if not path.exists():
@@ -1290,5 +1281,4 @@ class SelfImprovementPlugin:
                 seen.add(cid)
         self.state["processed_candidate_ids"] = processed[-5000:]
         self.state["accepted_self_training"] = int(self.state.get("accepted_self_training", 0) or 0) + len(candidate_ids)
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self.state_path.write_text(json.dumps(self.state, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        atomic_write_text(self.state_path, json.dumps(self.state, indent=2, ensure_ascii=False, sort_keys=True))

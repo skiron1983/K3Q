@@ -6,6 +6,7 @@ from typing import Dict, Iterable, List, Optional
 import json
 import time
 
+from .atomic_io import atomic_write_text
 from .config import K3QNativeConfig
 from .engine import K3QNativeEngine
 from .release_readiness import SmokeCase, contains_required_terms, load_release_cases
@@ -108,7 +109,7 @@ def write_release_stress_report(report: Dict[str, object], out_dir: Path) -> Dic
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "latest.json"
     md_path = out_dir / "latest.md"
-    json_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(json_path, json.dumps(report, indent=2, ensure_ascii=False))
     lines = [
         "# CrystalRelease Stress",
         "",
@@ -124,7 +125,7 @@ def write_release_stress_report(report: Dict[str, object], out_dir: Path) -> Dic
         good_flags = ", ".join(r.get("good_flags") or []) or "ok"
         bad_flags = ", ".join(r.get("bad_flags") or []) or "ok"
         lines.append(f"| {r.get('prompt')} | {r.get('good_ok')} | {r.get('bad_rejected')} | {good_flags} | {bad_flags} |")
-    md_path.write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(md_path, "\n".join(lines))
     return {"json": json_path, "markdown": md_path}
 
 
@@ -179,9 +180,8 @@ def write_contrast_pack(root: Path, pairs: Optional[List[ReleasePair]] = None, v
     train_path = out_dir / "crystal_release_contrast_train.jsonl"
     val_path = out_dir / "crystal_release_contrast_val.jsonl"
     for path, subset in [(train_path, train_rows), (val_path, val_rows)]:
-        with path.open("w", encoding="utf-8") as f:
-            for row in subset:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        content = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in subset)
+        atomic_write_text(path, content)
     return {"train": train_path, "validation": val_path}
 
 

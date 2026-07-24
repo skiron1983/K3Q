@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .accelerator import get_accelerator_info
+from .atomic_io import atomic_write_text
 from .crystal import build_crystal_from_texts, split_terms
 
 NEGATORS = {"ohne", "nicht", "kein", "keine", "niemals", "nie", "verboten", "streichen"}
@@ -186,9 +187,8 @@ class CrystalMemoryStore:
     def _save(self) -> None:
         self.meta_path.parent.mkdir(parents=True, exist_ok=True)
         self.vector_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.meta_path.open("w", encoding="utf-8") as f:
-            for r in self.records:
-                f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+        content = "".join(json.dumps(asdict(r), ensure_ascii=False) + "\n" for r in self.records)
+        atomic_write_text(self.meta_path, content)
         np.save(self.vector_path, self.vectors.astype(np.float32, copy=False))
 
     def migrate_legacy_jsonl(self, legacy_path: str | Path) -> int:
@@ -305,7 +305,7 @@ class CrystalMemoryStore:
             vals, idxs = torch.topk(sims, k=k)
             idx_list = idxs.detach().cpu().tolist()
             val_list = vals.detach().cpu().tolist()
-            return [(int(i), float(v)) for i, v in zip(idx_list, val_list)]
+            return [(int(i), float(v)) for i, v in zip(idx_list, val_list, strict=True)]
         except Exception:
             self._invalidate_vector_cache()
             return None

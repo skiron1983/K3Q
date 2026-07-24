@@ -27,6 +27,7 @@ class BindingCase:
     group: str
     prompt: str
     must: list[str]
+    expected_answer: str = ""
 
 
 def _binding_group(index: int, total: int) -> str:
@@ -40,7 +41,7 @@ def build_cases(cfg: K3QNativeConfig, limit: int = 18) -> list[BindingCase]:
     release_cases = load_release_cases(cfg, limit=limit)
     total = len(release_cases)
     return [
-        BindingCase(_binding_group(i, total), case.prompt, case.must_include)
+        BindingCase(_binding_group(i, total), case.prompt, case.must_include, case.expected_answer)
         for i, case in enumerate(release_cases)
     ]
 
@@ -65,13 +66,23 @@ def build_bound_cases(engine: K3QNativeEngine, cfg: K3QNativeConfig, limit: int 
             break
     total = len(selected)
     return [
-        (BindingCase(_binding_group(i, total), case.prompt, case.must_include), bound)
+        (BindingCase(_binding_group(i, total), case.prompt, case.must_include, case.expected_answer), bound)
         for i, (case, bound) in enumerate(selected)
     ]
 
 
 def contains_terms(answer: str, terms: list[str]) -> bool:
     return contains_required_terms(answer, terms)
+
+
+def contains_case_terms(answer: str, case: BindingCase, *, trusted_witness: bool = True) -> bool:
+    return contains_required_terms(
+        answer,
+        case.must,
+        expected_text=case.expected_answer,
+        prompt_text=case.prompt,
+        trusted_witness=trusted_witness,
+    )
 
 
 def raw_generate(engine: K3QNativeEngine, prompt: str, max_new: int = 220) -> tuple[str, str, list[str]]:
@@ -116,7 +127,7 @@ def _bound_result(engine: K3QNativeEngine, case: BindingCase, bound: str, source
         witness_text=bound if witness_released else None,
         enforce_topic=not witness_released,
     )
-    contains = contains_terms(bound, case.must)
+    contains = contains_case_terms(bound, case, trusted_witness=witness_released)
     ok = contains and not flags
     return {
         "group": case.group,
@@ -181,12 +192,12 @@ def run_benchmark(cfg: K3QNativeConfig, *, limit: int = 18, use_chat_path: bool 
                 "binding_hit": bound is not None,
                 "raw_source": raw_source,
                 "raw_answer": raw,
-                "raw_ok": contains_terms(raw, case.must) and not raw_flags,
-                "raw_contains": contains_terms(raw, case.must),
+                "raw_ok": contains_case_terms(raw, case, trusted_witness=raw_witness_released) and not raw_flags,
+                "raw_contains": contains_case_terms(raw, case, trusted_witness=raw_witness_released),
                 "raw_flags": sorted(set(raw_flags + release_flags)),
                 "chat_answer": chat,
-                "chat_ok": contains_terms(chat, case.must) and not chat_flags,
-                "chat_contains": contains_terms(chat, case.must),
+                "chat_ok": contains_case_terms(chat, case, trusted_witness=chat_witness_released) and not chat_flags,
+                "chat_contains": contains_case_terms(chat, case, trusted_witness=chat_witness_released),
                 "chat_flags": chat_flags,
                 "benchmark_mode": "chat-path",
                 "latency_ms": round((time.perf_counter() - started) * 1000.0, 1),
