@@ -2340,6 +2340,109 @@ def test_v170_adaptive_controller_can_prepend_fresh_repair_pack_sources():
         assert sources == [train, val, old_anchor]
 
 
+def test_v172_adaptive_controller_does_not_double_feed_prepared_anchors(tmp_path):
+    import scripts.run_adaptive_training_controller as runner
+
+    anchor = tmp_path / "anchor_train.jsonl"
+    anchor.write_text('{"prompt":"p","completion":"c"}\n', encoding="utf-8")
+
+    assert runner.chunk_extra_paths(prepare=True, anchor_sources=[anchor]) is None
+    assert runner.chunk_extra_paths(prepare=False, anchor_sources=[anchor]) == [anchor]
+
+
+def test_v172_adaptive_controller_limits_chunk_eval_samples():
+    import scripts.run_adaptive_training_controller as runner
+
+    class DummyConfig:
+        training_eval_samples = 32
+
+    cfg = DummyConfig()
+
+    previous = runner.apply_chunk_eval_sample_limit(cfg, 8)
+    assert previous == 32
+    assert cfg.training_eval_samples == 8
+
+    runner.restore_chunk_eval_sample_limit(cfg, previous)
+    assert cfg.training_eval_samples == 32
+
+
+def test_v172_adaptive_controller_reuses_identical_mini_accept_gate():
+    import scripts.run_adaptive_training_controller as runner
+
+    assert runner.can_reuse_gate_for_accept(
+        gate_mode="mini",
+        accept_gate_mode="mini",
+        target_eval_loss=1.1,
+        accept_target_eval_loss=1.1,
+        gate_passed=True,
+    )
+    assert not runner.can_reuse_gate_for_accept(
+        gate_mode="mini",
+        accept_gate_mode="full",
+        target_eval_loss=1.1,
+        accept_target_eval_loss=1.1,
+        gate_passed=True,
+    )
+    assert not runner.can_reuse_gate_for_accept(
+        gate_mode="mini",
+        accept_gate_mode="mini",
+        target_eval_loss=1.1,
+        accept_target_eval_loss=1.0,
+        gate_passed=True,
+    )
+
+
+def test_v172_mini_gate_checks_prompt_bindings(monkeypatch):
+    import scripts.run_adaptive_training_controller as runner
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        checkpoint = root / "checkpoint.pt"
+        checkpoint.write_bytes(b"ok")
+
+        class DummyConfig:
+            active_checkpoint = "checkpoint.pt"
+            native_eval_loss_gate = 1.1
+
+            def resolve(self, value):
+                return root / value
+
+        monkeypatch.setattr(
+            runner,
+            "checkpoint_meta",
+            lambda _cfg: {"eval_loss": 0.42, "last_loss": 0.31, "trained_steps": 25},
+        )
+
+        def weak_binding_gate(_cfg, *, limit):
+            return (
+                0.50,
+                ["prompt_known 0.500 < Binding-Gate 0.950"],
+                {"prompt_known": 0.50, "prompt_known_gate": 0.95, "prompt_binding_gate_score": 0.50},
+                {"prompt_benchmark": str(root / "prompt.md")},
+            )
+
+        monkeypatch.setattr(runner, "run_prompt_binding_gate", weak_binding_gate)
+
+        report, _artifacts = runner.run_mini_gate(DummyConfig(), target_eval_loss=1.1)
+
+        assert not report.passed
+        assert report.score == 0.50
+        assert "prompt_known 0.500 < Binding-Gate 0.950" in report.reasons
+        assert report.metrics["prompt_binding_gate_score"] == 0.50
+
+
+def test_v172_training_reader_accepts_utf8_bom_jsonl(tmp_path):
+    from k3q_native.training import extract_texts_from_file
+
+    source = tmp_path / "bom.jsonl"
+    source.write_text('{"prompt":"was ist sprache?","completion":"Sprache ist Kommunikation."}\n', encoding="utf-8-sig")
+
+    texts = extract_texts_from_file(source)
+
+    assert texts
+    assert "Sprache ist Kommunikation." in texts[0]
+
+
 def test_v171_chat_control_handles_arithmetic_generically(tmp_path):
     import json
     from k3q_native.chat_control import ChatControl

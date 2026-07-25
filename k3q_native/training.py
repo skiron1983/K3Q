@@ -54,7 +54,7 @@ class TrainResult:
 
 def read_text_file(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
         return path.read_text(encoding="latin-1", errors="replace")
 
@@ -1318,7 +1318,8 @@ def train_native(
                 optimizer.step()
             trained += 1
             last_loss = float(loss.detach().cpu())
-            if trained % max(1, int(cfg.save_every_steps)) == 0 or trained - start_steps >= steps_goal:
+            finished_goal = trained - start_steps >= steps_goal
+            if trained % max(1, int(cfg.save_every_steps)) == 0 and not finished_goal:
                 completed_steps = trained - start_steps
                 step_elapsed = max(1e-9, time.perf_counter() - started)
                 steps_per_second = completed_steps / step_elapsed
@@ -1355,6 +1356,10 @@ def train_native(
             break
 
     eval_loss = _mini_eval_loss(model, eval_dataset, cfg, device)
+    elapsed = time.perf_counter() - started
+    completed_steps = max(0, trained - start_steps)
+    steps_per_second = completed_steps / max(elapsed, 1e-9)
+    samples_per_second = completed_steps * bs / max(elapsed, 1e-9)
     meta.update({
         "trained_steps": trained,
         "mode": mode,
@@ -1368,14 +1373,12 @@ def train_native(
         "device": device,
         "tensor_device": tensor_device,
         "mixed_precision": amp_enabled,
+        "steps_per_second": steps_per_second,
+        "samples_per_second": samples_per_second,
         "finished_at": time.time(),
         "version": cfg.version,
     })
     save_checkpoint(cfg.resolve(cfg.active_checkpoint), model, cfg, meta=meta, optimizer_state=optimizer.state_dict())
-    elapsed = time.perf_counter() - started
-    completed_steps = max(0, trained - start_steps)
-    steps_per_second = completed_steps / max(elapsed, 1e-9)
-    samples_per_second = completed_steps * bs / max(elapsed, 1e-9)
     score = 1.0 / (1.0 + max(0.0, eval_loss)) if eval_loss else 0.0
     replay_archive = create_replay_shards_from_last_new(cfg) if archive_replay else {"message": "Replay-Sharding wird nach der Auto-Pipeline ausgeführt."}
     readiness_gate = float(getattr(cfg, "native_eval_loss_gate", 2.20) or 0.0)

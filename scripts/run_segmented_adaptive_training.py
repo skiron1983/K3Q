@@ -303,6 +303,13 @@ def build_segments(
 def write_report(stage: dict[str, Any]) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     REPORT_JSON.write_text(json.dumps(stage, indent=2, ensure_ascii=False), encoding="utf-8")
+    manifest = stage.get("manifest") or {}
+    segments = stage.get("segments") or []
+    final_gate = stage.get("final_gate") or {}
+    binding_stage = stage.get("binding_stabilization") or {}
+    segment_total = len(manifest.get("segments") or [])
+    segment_accepted = sum(1 for row in segments if bool(row.get("accepted")))
+    real_repair = any(str(row.get("rescue_kind") or "").strip() for row in stage.get("rescue_rounds", []))
     lines = [
         "# Segmented Adaptive Training",
         "",
@@ -311,9 +318,16 @@ def write_report(stage: dict[str, Any]) -> None:
         f"Status: `{stage.get('status')}`",
         f"Final akzeptiert: `{stage.get('accepted')}`",
         "",
+        "## Status-Uebersicht",
+        f"- Segmente bestanden: `{segment_accepted}/{segment_total}`",
+        f"- Final-Gate bestanden: `{final_gate.get('passed') if final_gate else None}`",
+        f"- Binding-Stabilisierung genutzt: `{bool(binding_stage)}`",
+        f"- Binding-Stabilisierung bestanden: `{binding_stage.get('passed') if binding_stage else None}`",
+        f"- Echtes Repair-Training genutzt: `{real_repair}`",
+        f"- Rollback ausgefuehrt: `{bool(stage.get('restore'))}`",
+        "",
         "## Segmentierung",
     ]
-    manifest = stage.get("manifest") or {}
     lines.append(f"- Train-Samples: `{manifest.get('train_samples', 0)}`")
     lines.append(f"- Validation-Samples: `{manifest.get('validation_samples', 0)}`")
     lines.append(f"- Segmentgroesse: `{manifest.get('segment_samples', 0)}`")
@@ -372,6 +386,21 @@ def write_report(stage: dict[str, Any]) -> None:
                 f"gap=`{row.get('loss_gap')}` eval=`{row.get('final_eval_loss')}` "
                 f"target=`{row.get('target_eval_loss')}`"
             )
+    if stage.get("binding_stabilization"):
+        binding = stage["binding_stabilization"]
+        lines.extend(
+            [
+                "",
+                "## Binding-Stabilisierung",
+                f"- Prepared: `{binding.get('prepared')}`",
+                f"- Bestanden: `{binding.get('passed')}`",
+                f"- Score: `{binding.get('score')}`",
+                f"- Rows: `{binding.get('rows')}`",
+                f"- Anchor-Rows: `{binding.get('anchor_rows', 0)}`",
+            ]
+        )
+        for path in binding.get("sources", []) or []:
+            lines.append(f"- Quelle: `{path}`")
     if stage.get("accept_repair_pack"):
         pack = stage["accept_repair_pack"]
         lines.extend(
@@ -457,6 +486,8 @@ def run_controller_stage(
         str(args.lr_ramp_max_lr),
         "--lr-ramp-target-eval-loss",
         str(lr_ramp_target_eval_loss),
+        "--chunk-eval-samples",
+        str(args.chunk_eval_samples),
         "--success-patience",
         str(success_patience),
         "--plateau-patience",
@@ -630,6 +661,7 @@ def main() -> None:
     parser.add_argument("--lr-ramp-max-factor", type=float, default=5.0)
     parser.add_argument("--lr-ramp-max-lr", type=float, default=3.0e-4)
     parser.add_argument("--disable-lr-ramp", action="store_true")
+    parser.add_argument("--chunk-eval-samples", type=int, default=8)
     parser.add_argument("--success-patience", type=int, default=3)
     parser.add_argument("--plateau-patience", type=int, default=0)
     parser.add_argument("--regression-patience", type=int, default=2)

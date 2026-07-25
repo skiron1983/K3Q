@@ -80,6 +80,45 @@ def checkpoint_meta(cfg: Any) -> dict[str, Any]:
     return {}
 
 
+def _prompt_binding_rate(row: dict[str, Any], key: str = "chat_ok") -> float:
+    cases = int(row.get("cases", 0) or 0)
+    if cases <= 0:
+        return 0.0
+    return float(row.get(key, 0) or 0) / cases
+
+
+def run_prompt_binding_gate(cfg: Any, *, limit: int = 12) -> tuple[float, list[str], dict[str, Any], dict[str, str]]:
+    from prompt_binding_benchmark import run_benchmark as run_prompt_benchmark, write_report as write_prompt_report
+    from k3q_native.release_readiness import release_gates
+
+    prompt_benchmark = run_prompt_benchmark(cfg, limit=max(1, int(limit)), use_chat_path=False)
+    write_prompt_report(prompt_benchmark)
+    summary = prompt_benchmark.get("summary") or {}
+    gates = release_gates(cfg)
+    reasons: list[str] = []
+    metrics: dict[str, Any] = {
+        "prompt_binding_gate_mode": prompt_benchmark.get("mode", "binding-fast-path"),
+        "prompt_binding_case_limit": prompt_benchmark.get("case_limit", limit),
+    }
+    scores: list[float] = []
+    for group in ["known", "paraphrase", "novel"]:
+        metric = f"prompt_{group}"
+        row = summary.get(group) or {}
+        value = _prompt_binding_rate(row)
+        gate = float(gates.get(metric, 0.95) or 0.95)
+        metrics[metric] = value
+        metrics[f"{metric}_cases"] = int(row.get("cases", 0) or 0)
+        metrics[f"{metric}_binding_hits"] = int(row.get("binding_hits", 0) or 0)
+        metrics[f"{metric}_gate"] = gate
+        scores.append(1.0 if gate <= 0.0 else value / gate)
+        if value < gate:
+            reasons.append(f"{metric} {value:.3f} < Binding-Gate {gate:.3f}")
+    score = max(0.0, min(1.0, min(scores, default=1.0)))
+    metrics["prompt_binding_gate_score"] = score
+    artifacts = {"prompt_benchmark": str(ROOT / "outputs" / "prompt_binding_benchmark" / "latest.md")}
+    return score, reasons, metrics, artifacts
+
+
 def run_mini_gate(cfg: Any, *, target_eval_loss: float) -> tuple[Any, dict[str, Path]]:
     from k3q_native.release_readiness import ReleaseReadinessReport, write_release_readiness_report
 
@@ -103,6 +142,18 @@ def run_mini_gate(cfg: Any, *, target_eval_loss: float) -> tuple[Any, dict[str, 
     }
     if not metrics["checkpoint_exists"]:
         reasons.append("checkpoint_exists ist nicht aktiv")
+    binding_artifacts: dict[str, str] = {}
+    if metrics["checkpoint_exists"] and metrics["trained_steps"] > 0:
+        try:
+            binding_score, binding_reasons, binding_metrics, binding_artifacts = run_prompt_binding_gate(cfg, limit=12)
+        except Exception as exc:
+            binding_score = 0.0
+            binding_reasons = [f"Prompt-Binding-Mini-Gate konnte nicht laufen: {exc}"]
+            binding_metrics = {"prompt_binding_gate_score": 0.0, "prompt_binding_gate_error": str(exc)}
+            binding_artifacts = {}
+        metrics.update(binding_metrics)
+        reasons.extend(binding_reasons)
+        gate_score = min(gate_score, binding_score)
     report = ReleaseReadinessReport(
         created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
         passed=not reasons,
@@ -110,7 +161,7 @@ def run_mini_gate(cfg: Any, *, target_eval_loss: float) -> tuple[Any, dict[str, 
         reasons=reasons,
         metrics=metrics,
         smoke=[],
-        artifacts={},
+        artifacts=binding_artifacts,
     )
     artifacts = write_release_readiness_report(report, cfg.resolve("outputs/release_readiness"))
     return report, artifacts
@@ -172,8 +223,17 @@ def run_quick_gate(cfg: Any) -> tuple[Any, dict[str, Path]]:
         if result.flags:
             detail.append("flags=" + ",".join(result.flags[:4]))
         reasons.append(f"Smoke fehlgeschlagen: {result.prompt} ({'; '.join(detail)})")
+    try:
+        binding_score, binding_reasons, binding_metrics, binding_artifacts = run_prompt_binding_gate(cfg, limit=18)
+    except Exception as exc:
+        binding_score = 0.0
+        binding_reasons = [f"Prompt-Binding-Quick-Gate konnte nicht laufen: {exc}"]
+        binding_metrics = {"prompt_binding_gate_score": 0.0, "prompt_binding_gate_error": str(exc)}
+        binding_artifacts = {}
+    metrics.update(binding_metrics)
+    reasons.extend(binding_reasons)
     score = min(float(metrics.get(name, 0.0) or 0.0) / gate for name, gate in gates.items())
-    score = max(0.0, min(1.0, score))
+    score = max(0.0, min(1.0, min(score, binding_score)))
     report = ReleaseReadinessReport(
         created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
         passed=not reasons,
@@ -181,7 +241,7 @@ def run_quick_gate(cfg: Any) -> tuple[Any, dict[str, Path]]:
         reasons=reasons,
         metrics=metrics,
         smoke=smoke,
-        artifacts={"autoeval": str(autoeval.artifacts.get("markdown"))},
+        artifacts={"autoeval": str(autoeval.artifacts.get("markdown")), **binding_artifacts},
     )
     artifacts = write_release_readiness_report(report, cfg.resolve("outputs/release_readiness"))
     return report, artifacts
@@ -248,6 +308,22 @@ def run_gate(cfg: Any, gate_mode: str, *, target_eval_loss: float) -> tuple[Any,
     return run_full_gate(cfg)
 
 
+def can_reuse_gate_for_accept(
+    *,
+    gate_mode: str,
+    accept_gate_mode: str,
+    target_eval_loss: float,
+    accept_target_eval_loss: float,
+    gate_passed: bool,
+) -> bool:
+    return (
+        bool(gate_passed)
+        and gate_mode == accept_gate_mode
+        and gate_mode in {"mini", "quick"}
+        and abs(float(target_eval_loss) - float(accept_target_eval_loss)) <= 1.0e-12
+    )
+
+
 def existing_anchor_sources(extra_sources: list[Path] | None = None) -> list[Path]:
     sources: list[Path] = []
     repair_root = OUT_DIR / "repair_packs"
@@ -279,6 +355,25 @@ def merge_sources(user_sources: list[Path], anchor_sources: list[Path]) -> list[
         seen.add(key)
         result.append(path)
     return result
+
+
+def chunk_extra_paths(*, prepare: bool, anchor_sources: list[Path]) -> list[Path] | None:
+    if prepare:
+        return None
+    return anchor_sources if anchor_sources else None
+
+
+def apply_chunk_eval_sample_limit(cfg: Any, chunk_eval_samples: int) -> object:
+    previous = getattr(cfg, "training_eval_samples", None)
+    if int(chunk_eval_samples or 0) > 0:
+        current = int(previous or chunk_eval_samples)
+        cfg.training_eval_samples = max(1, min(current, int(chunk_eval_samples)))
+    return previous
+
+
+def restore_chunk_eval_sample_limit(cfg: Any, previous: object) -> None:
+    if previous is not None:
+        cfg.training_eval_samples = previous
 
 
 def repair_pack_sources(repair_pack: dict[str, Any]) -> list[Path]:
@@ -607,6 +702,9 @@ def write_accept_failure_repair_pack(
 def write_stage_report(stage: dict[str, Any]) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     REPORT_JSON.write_text(json.dumps(stage, indent=2, ensure_ascii=False), encoding="utf-8")
+    accept_gate = stage.get("accept_gate") or {}
+    binding_stage = stage.get("binding_stabilization") or {}
+    real_repair = any(str(row.get("rescue_kind") or "").strip() for row in stage.get("rescue_rounds", []))
     lines = [
         "# Adaptive Training Controller",
         "",
@@ -615,6 +713,14 @@ def write_stage_report(stage: dict[str, Any]) -> None:
         f"Aktion: `{stage.get('final_action')}`",
         f"Akzeptiert: `{stage.get('accepted')}`",
         f"Rollback: `{bool(stage.get('restore'))}`",
+        "",
+        "## Status-Uebersicht",
+        f"- Training akzeptiert: `{stage.get('accepted')}`",
+        f"- Accept-Gate bestanden: `{accept_gate.get('passed') if accept_gate else None}`",
+        f"- Binding-Stabilisierung genutzt: `{bool(binding_stage)}`",
+        f"- Binding-Stabilisierung bestanden: `{binding_stage.get('passed') if binding_stage else None}`",
+        f"- Echtes Repair-Training genutzt: `{real_repair}`",
+        f"- Rollback ausgefuehrt: `{bool(stage.get('restore'))}`",
         "",
         "## Parameter",
     ]
@@ -674,6 +780,21 @@ def write_stage_report(stage: dict[str, Any]) -> None:
         if reasons:
             lines.append("- Gruende:")
             lines.extend(f"  - {reason}" for reason in reasons[:30])
+    if stage.get("binding_stabilization"):
+        binding = stage["binding_stabilization"]
+        lines.extend(
+            [
+                "",
+                "## Binding-Stabilisierung",
+                f"- Prepared: `{binding.get('prepared')}`",
+                f"- Bestanden: `{binding.get('passed')}`",
+                f"- Score: `{binding.get('score')}`",
+                f"- Rows: `{binding.get('rows')}`",
+                f"- Anchor-Rows: `{binding.get('anchor_rows', 0)}`",
+            ]
+        )
+        for path in binding.get("sources", []) or []:
+            lines.append(f"- Quelle: `{path}`")
     if stage.get("accept_repair_pack"):
         pack = stage["accept_repair_pack"]
         lines.extend(
@@ -712,6 +833,7 @@ def main() -> None:
     parser.add_argument("--lr-ramp-max-factor", type=float, default=1.0)
     parser.add_argument("--lr-ramp-max-lr", type=float, default=0.0)
     parser.add_argument("--lr-ramp-target-eval-loss", type=float, default=0.0)
+    parser.add_argument("--chunk-eval-samples", type=int, default=8)
     parser.add_argument("--success-patience", type=int, default=3)
     parser.add_argument("--plateau-patience", type=int, default=3)
     parser.add_argument("--regression-patience", type=int, default=2)
@@ -777,6 +899,7 @@ def main() -> None:
             "lr_ramp_max_factor": float(args.lr_ramp_max_factor),
             "lr_ramp_max_lr": float(args.lr_ramp_max_lr),
             "lr_ramp_target_eval_loss": lr_ramp_target_eval_loss,
+            "chunk_eval_samples": int(args.chunk_eval_samples),
             "success_patience": thresholds.success_patience,
             "plateau_patience": thresholds.plateau_patience,
             "regression_patience": thresholds.regression_patience,
@@ -865,17 +988,21 @@ def main() -> None:
             lr_ramp_target_eval_loss=lr_ramp_target_eval_loss,
         )
         train_started = time.perf_counter()
-        train = train_native(
-            cfg,
-            extra_paths=anchor_sources if anchor_sources else None,
-            max_steps=chunk_steps,
-            epochs=int(args.epochs),
-            batch_size=batch,
-            learning_rate=chunk_lr,
-            mode=args.mode,
-            resume=True,
-            archive_replay=False,
-        )
+        previous_training_eval_samples = apply_chunk_eval_sample_limit(cfg, int(args.chunk_eval_samples or 0))
+        try:
+            train = train_native(
+                cfg,
+                extra_paths=chunk_extra_paths(prepare=bool(args.prepare), anchor_sources=anchor_sources),
+                max_steps=chunk_steps,
+                epochs=int(args.epochs),
+                batch_size=batch,
+                learning_rate=chunk_lr,
+                mode=args.mode,
+                resume=True,
+                archive_replay=False,
+            )
+        finally:
+            restore_chunk_eval_sample_limit(cfg, previous_training_eval_samples)
         train_seconds = time.perf_counter() - train_started
         meta = checkpoint_meta(cfg)
         write_status(state="gate", message="Adaptives Gate laeuft", chunk=len(history) + 1, gate_mode=args.gate_mode)
@@ -923,10 +1050,23 @@ def main() -> None:
             lr = decision.next_learning_rate
             continue
         if decision.action == "success_stop":
-            write_status(state="accept_gate", message="Finales Accept-Gate laeuft", gate_mode=args.accept_gate_mode)
-            accept_started = time.perf_counter()
-            accept_report, accept_artifacts = run_gate(cfg, args.accept_gate_mode, target_eval_loss=accept_target_eval_loss)
-            accept_seconds = time.perf_counter() - accept_started
+            reuse_accept_gate = can_reuse_gate_for_accept(
+                gate_mode=args.gate_mode,
+                accept_gate_mode=args.accept_gate_mode,
+                target_eval_loss=target_eval_loss,
+                accept_target_eval_loss=accept_target_eval_loss,
+                gate_passed=bool(gate_report.passed),
+            )
+            if reuse_accept_gate:
+                write_status(state="accept_gate", message="Finales Accept-Gate vom frischen Chunk-Gate uebernommen", gate_mode=args.accept_gate_mode)
+                accept_report = gate_report
+                accept_artifacts = final_artifacts
+                accept_seconds = 0.0
+            else:
+                write_status(state="accept_gate", message="Finales Accept-Gate laeuft", gate_mode=args.accept_gate_mode)
+                accept_started = time.perf_counter()
+                accept_report, accept_artifacts = run_gate(cfg, args.accept_gate_mode, target_eval_loss=accept_target_eval_loss)
+                accept_seconds = time.perf_counter() - accept_started
             final_report = accept_report
             final_artifacts = accept_artifacts
             accept_row = {
@@ -938,6 +1078,7 @@ def main() -> None:
                 "report": str(accept_artifacts.get("markdown")) if accept_artifacts else None,
                 "chunk": obs.chunk,
                 "new_steps": obs.new_steps,
+                "reused_from_chunk_gate": reuse_accept_gate,
             }
             stage["accept_gate"] = accept_row
             stage["accept_attempts"].append(accept_row)
