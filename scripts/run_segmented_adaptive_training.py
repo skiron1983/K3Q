@@ -98,6 +98,44 @@ def final_loss_gap(eval_loss: object, eval_gate: object) -> float:
     return max(0.0, loss - gate)
 
 
+def repair_pack_sources(repair_pack: dict[str, Any]) -> list[Path]:
+    sources: list[Path] = []
+    for key in ["train_path", "validation_path"]:
+        value = repair_pack.get(key)
+        if not value:
+            continue
+        path = Path(str(value))
+        if path.exists():
+            sources.append(path)
+    return sources
+
+
+def should_stop_gate_repair_for_score_drift(
+    attempts: list[dict[str, Any]],
+    *,
+    repair_start_index: int,
+    min_gain: float = 0.02,
+    patience: int = 2,
+) -> bool:
+    if patience <= 0:
+        return False
+    previous = attempts[: max(0, repair_start_index)]
+    repair_attempts = attempts[max(0, repair_start_index) :]
+    if len(repair_attempts) < patience:
+        return False
+    best_before = max((finite_float(row.get("score"), 0.0) for row in previous), default=0.0)
+    best_seen = best_before
+    stale = 0
+    for row in repair_attempts:
+        score = finite_float(row.get("score"), 0.0)
+        if score > best_seen + min_gain:
+            best_seen = score
+            stale = 0
+        else:
+            stale += 1
+    return stale >= patience and best_seen <= best_before + min_gain
+
+
 def collect_rescue_sources(manifest: dict[str, Any]) -> list[str]:
     sources: list[str] = []
     seen: set[str] = set()
@@ -625,6 +663,7 @@ def main() -> None:
     parser.add_argument("--rescue-repair-max-lr", type=float, default=6.0e-5)
     parser.add_argument("--full-gate-anchor-repair-limit", type=int, default=128)
     parser.add_argument("--full-gate-anchor-repair-min-steps", type=int, default=1500)
+    parser.add_argument("--disable-full-gate-binding-stabilization", action="store_true")
     parser.add_argument("--disable-full-gate-anchor-repair", action="store_true")
     parser.add_argument("--disable-final-rescue", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -633,6 +672,7 @@ def main() -> None:
 
     from k3q_native.checkpoint_gate import archive_active_checkpoint, archive_training_state, restore_training_state
     from k3q_native.config import K3QNativeConfig
+    from k3q_native.training import prepare_files
     from run_adaptive_training_controller import checkpoint_meta, run_full_gate, write_accept_failure_repair_pack
 
     started = time.perf_counter()
@@ -931,6 +971,52 @@ def main() -> None:
             rescue_enabled
             and not final_passed
             and final_report is not None
+            and bool((stage.get("final_gate") or {}).get("loss_passed"))
+            and not bool(args.disable_full_gate_binding_stabilization)
+        ):
+            anchor_repair_enabled = not bool(args.disable_full_gate_anchor_repair)
+            write_status(
+                state="binding_stabilization",
+                message="Full-Gate-Bindings werden vor Repair-Training stabilisiert",
+            )
+            repair_pack = write_accept_failure_repair_pack(
+                final_report,
+                cfg,
+                include_anchor_rows=anchor_repair_enabled,
+                anchor_limit=max(0, int(args.full_gate_anchor_repair_limit)),
+            )
+            stage["accept_repair_pack"] = repair_pack
+            binding_sources = repair_pack_sources(repair_pack)
+            binding_stage: dict[str, Any] = {
+                "rows": int(repair_pack.get("rows") or 0),
+                "anchor_rows": int(repair_pack.get("anchor_rows") or 0),
+                "sources": [str(path) for path in binding_sources],
+                "prepared": False,
+            }
+            if binding_sources:
+                prep = prepare_files(binding_sources, cfg)
+                binding_stage["prepared"] = True
+                binding_stage["prepare_message"] = prep.message
+                gate_summary, final_report = evaluate_final_gate(
+                    cfg,
+                    args,
+                    label="final_after_binding_stabilization",
+                    run_dir=run_dir,
+                    run_full_gate=run_full_gate,
+                    checkpoint_meta=checkpoint_meta,
+                )
+                stage["final_gate"] = gate_summary
+                stage["final_gate_attempts"].append(gate_summary)
+                final_passed = bool(gate_summary.get("passed"))
+                binding_stage["score"] = gate_summary.get("score")
+                binding_stage["passed"] = final_passed
+            stage["binding_stabilization"] = binding_stage
+            write_report(stage)
+
+        if (
+            rescue_enabled
+            and not final_passed
+            and final_report is not None
             and int(args.rescue_repair_steps) > 0
         ):
             anchor_repair_enabled = not bool(args.disable_full_gate_anchor_repair)
@@ -941,6 +1027,7 @@ def main() -> None:
             repair_check_steps = min(max(1, int(args.rescue_chunk_steps)), repair_step_budget)
             repair_attempts = max(1, math.ceil(repair_step_budget / repair_check_steps))
             repair_steps_done = 0
+            repair_start_index = len(stage.get("final_gate_attempts") or [])
             for repair_index in range(1, repair_attempts + 1):
                 if final_report is None or final_passed:
                     break
@@ -1039,6 +1126,18 @@ def main() -> None:
                 stage["final_gate_attempts"].append(gate_summary)
                 final_passed = bool(gate_summary.get("passed"))
                 write_report(stage)
+                if should_stop_gate_repair_for_score_drift(
+                    list(stage.get("final_gate_attempts") or []),
+                    repair_start_index=repair_start_index,
+                ):
+                    stage["repair_stop_reason"] = "Full-Gate-Score verbesserte sich durch Repair-Training nicht."
+                    write_status(
+                        state="repair_score_drift_stop",
+                        message="Repair-Training gestoppt, weil der Full-Gate-Score nicht besser wird",
+                        repair_attempt=repair_index,
+                        score=gate_summary.get("score"),
+                    )
+                    break
                 if final_passed or repair_steps_done >= repair_step_budget:
                     break
 

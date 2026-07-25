@@ -2873,3 +2873,27 @@ def test_v156_adaptive_training_stops_at_max_steps():
     decision = decide_adaptive_action(history, thresholds, current_lr=1e-5)
 
     assert decision.action == "max_steps_stop"
+
+
+def test_v172_segmented_gate_repair_stops_after_score_drift():
+    from scripts import run_segmented_adaptive_training as runner
+
+    attempts = [
+        {"label": "final_initial", "score": 0.80},
+        {"label": "final_after_gate_repair_01", "score": 0.73},
+        {"label": "final_after_gate_repair_02", "score": 0.74},
+    ]
+
+    assert runner.should_stop_gate_repair_for_score_drift(attempts, repair_start_index=1)
+
+
+def test_v172_segmented_gate_repair_continues_after_real_gain():
+    from scripts import run_segmented_adaptive_training as runner
+
+    attempts = [
+        {"label": "final_initial", "score": 0.30},
+        {"label": "final_after_gate_repair_01", "score": 0.62},
+        {"label": "final_after_gate_repair_02", "score": 0.63},
+    ]
+
+    assert not runner.should_stop_gate_repair_for_score_drift(attempts, repair_start_index=1)

@@ -948,10 +948,51 @@ def main() -> None:
                 stage["accepted_snapshot"] = accepted_snapshot.as_dict()
                 break
             else:
-                write_status(state="accept_gate_failed", message="Accept-Gate nicht bestanden; Training laeuft bis Max-Steps weiter", gate_mode=args.accept_gate_mode, new_steps=obs.new_steps, max_steps=thresholds.max_new_steps)
+                write_status(state="binding_stabilization", message="Accept-Gate-Bindings werden vor weiterem Training stabilisiert", gate_mode=args.accept_gate_mode)
                 repair_pack = write_accept_failure_repair_pack(accept_report, cfg)
                 stage["accept_repair_pack"] = repair_pack
-                anchor_sources = prepend_anchor_sources(anchor_sources, repair_pack_sources(repair_pack))
+                binding_sources = repair_pack_sources(repair_pack)
+                binding_stage = {
+                    "rows": int(repair_pack.get("rows") or 0),
+                    "anchor_rows": int(repair_pack.get("anchor_rows") or 0),
+                    "sources": [str(path) for path in binding_sources],
+                    "prepared": False,
+                }
+                if binding_sources:
+                    prep = prepare_files(binding_sources, cfg)
+                    binding_stage["prepared"] = True
+                    binding_stage["prepare_message"] = prep.message
+                    write_status(state="accept_gate", message="Accept-Gate laeuft nach Binding-Stabilisierung", gate_mode=args.accept_gate_mode)
+                    accept_started = time.perf_counter()
+                    accept_report, accept_artifacts = run_gate(cfg, args.accept_gate_mode, target_eval_loss=accept_target_eval_loss)
+                    accept_seconds = time.perf_counter() - accept_started
+                    final_report = accept_report
+                    final_artifacts = accept_artifacts
+                    accept_row = {
+                        "mode": args.accept_gate_mode,
+                        "seconds": accept_seconds,
+                        "passed": bool(accept_report.passed),
+                        "score": float(accept_report.score),
+                        "reasons": list(accept_report.reasons[:80]),
+                        "report": str(accept_artifacts.get("markdown")) if accept_artifacts else None,
+                        "chunk": obs.chunk,
+                        "new_steps": obs.new_steps,
+                        "after_binding_stabilization": True,
+                    }
+                    stage["accept_gate"] = accept_row
+                    stage["accept_attempts"].append(accept_row)
+                    binding_stage["passed"] = bool(accept_report.passed)
+                    binding_stage["score"] = float(accept_report.score)
+                stage["binding_stabilization"] = binding_stage
+                write_stage_report(stage)
+                if accept_report.passed:
+                    write_status(state="accepted", message="Accept-Gate nach Binding-Stabilisierung bestanden")
+                    accepted_snapshot = archive_active_checkpoint(cfg, "accepted_adaptive_training_binding_stabilized")
+                    stage["accepted"] = True
+                    stage["accepted_snapshot"] = accepted_snapshot.as_dict()
+                    break
+                write_status(state="accept_gate_failed", message="Accept-Gate nicht bestanden; Training laeuft bis Max-Steps weiter", gate_mode=args.accept_gate_mode, new_steps=obs.new_steps, max_steps=thresholds.max_new_steps)
+                anchor_sources = prepend_anchor_sources(anchor_sources, binding_sources)
                 stage["anchor_sources"] = [str(p) for p in anchor_sources]
                 write_stage_report(stage)
                 if obs.new_steps < thresholds.max_new_steps:
@@ -990,8 +1031,50 @@ def main() -> None:
                     stage["accepted"] = True
                     stage["accepted_snapshot"] = accepted_snapshot.as_dict()
                 else:
-                    write_status(state="accept_gate_failed", message="Accept-Gate nicht bestanden; Repair-Pack wird geschrieben", gate_mode=args.accept_gate_mode)
-                    stage["accept_repair_pack"] = write_accept_failure_repair_pack(accept_report, cfg)
+                    write_status(state="binding_stabilization", message="Accept-Gate-Bindings werden vor Rollback stabilisiert", gate_mode=args.accept_gate_mode)
+                    repair_pack = write_accept_failure_repair_pack(accept_report, cfg)
+                    stage["accept_repair_pack"] = repair_pack
+                    binding_sources = repair_pack_sources(repair_pack)
+                    binding_stage = {
+                        "rows": int(repair_pack.get("rows") or 0),
+                        "anchor_rows": int(repair_pack.get("anchor_rows") or 0),
+                        "sources": [str(path) for path in binding_sources],
+                        "prepared": False,
+                    }
+                    if binding_sources:
+                        prep = prepare_files(binding_sources, cfg)
+                        binding_stage["prepared"] = True
+                        binding_stage["prepare_message"] = prep.message
+                        write_status(state="accept_gate", message="Accept-Gate laeuft nach Binding-Stabilisierung", gate_mode=args.accept_gate_mode)
+                        accept_started = time.perf_counter()
+                        accept_report, accept_artifacts = run_gate(cfg, args.accept_gate_mode, target_eval_loss=accept_target_eval_loss)
+                        accept_seconds = time.perf_counter() - accept_started
+                        final_report = accept_report
+                        final_artifacts = accept_artifacts
+                        accept_row = {
+                            "mode": args.accept_gate_mode,
+                            "seconds": accept_seconds,
+                            "passed": bool(accept_report.passed),
+                            "score": float(accept_report.score),
+                            "reasons": list(accept_report.reasons[:80]),
+                            "report": str(accept_artifacts.get("markdown")) if accept_artifacts else None,
+                            "chunk": obs.chunk,
+                            "new_steps": obs.new_steps,
+                            "after_binding_stabilization": True,
+                        }
+                        stage["accept_gate"] = accept_row
+                        stage["accept_attempts"].append(accept_row)
+                        binding_stage["passed"] = bool(accept_report.passed)
+                        binding_stage["score"] = float(accept_report.score)
+                    stage["binding_stabilization"] = binding_stage
+                    write_stage_report(stage)
+                    if accept_report.passed:
+                        write_status(state="accepted", message="Accept-Gate nach Binding-Stabilisierung bestanden")
+                        accepted_snapshot = archive_active_checkpoint(cfg, "accepted_adaptive_training_max_steps_binding_stabilized")
+                        stage["accepted"] = True
+                        stage["accepted_snapshot"] = accepted_snapshot.as_dict()
+                        break
+                    write_status(state="accept_gate_failed", message="Accept-Gate nicht bestanden; Rollback wird vorbereitet", gate_mode=args.accept_gate_mode)
                     if not args.no_rollback_on_fail:
                         write_status(state="rollback", message="Accept-Gate nicht bestanden; Startzustand wird wiederhergestellt")
                         stage["restore"] = restore_training_state(cfg, pre_snapshot)
