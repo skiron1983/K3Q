@@ -248,6 +248,60 @@ def test_spelling_topic_question_is_not_correction_prompt():
         assert "correction-content-drift" not in eng._native_output_quality_flags(answer, answer, user_text=prompt)
 
 
+def test_chat_control_does_not_treat_topic_questions_as_corrections():
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl()
+    control.policy = {
+        "correction": {
+            "enabled": True,
+            "patterns": [r"\brechtschreib\w*\b", r"\bgrammatik\b", r"\bkorrigier\w*\b"],
+            "replacements": {"falsh": "falsch"},
+        }
+    }
+
+    assert control.propose("Was ist Grammatik") is None
+    assert control.propose("Wie sollte K3Q mit Rechtschreibfehlern umgehen") is None
+    candidate = control.propose("Korrigiere: Die Rechnung ist falsh.")
+    assert candidate is not None
+    assert candidate.intent == "correction"
+    assert "falsch" in candidate.answer
+
+
+def test_chat_control_does_not_preempt_noop_correction():
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl()
+    control.policy = {
+        "correction": {
+            "enabled": True,
+            "patterns": [r"\bkorrigier\w*\b"],
+            "replacements": {},
+        }
+    }
+
+    assert control.propose("Korrigiere: Ich moechte eine kurze Erklaerung.") is None
+
+
+def test_correction_quality_rejects_short_content_replacement():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(
+            root_dir=td,
+            hidden_size=16,
+            crystal_dim=16,
+            slot_dim=8,
+            tensor_slots=4,
+            max_seq_len=16,
+            crystal_slots=24,
+            arena_candidates=2,
+        )
+        eng = K3QNativeEngine(cfg)
+        prompt = "Korrigiere: Der Test haben funktioniert."
+        bad = "Der Checkpoint hat funktioniert."
+
+        assert "correction-content-drift" in eng._native_output_quality_flags(bad, bad, user_text=prompt)
+
+
 def test_prompt_binding_prefers_correction_that_preserves_content():
     with tempfile.TemporaryDirectory() as td:
         cfg = K3QNativeConfig(
@@ -309,6 +363,45 @@ def test_prompt_binding_rejects_fuzzy_correction_with_changed_content():
         eng = K3QNativeEngine(cfg)
 
         assert eng._prompt_binding_lookup(query) is None
+
+
+def test_math_skill_solves_ratio_generically():
+    from k3q_native.plugins.math_skill import MathSkill
+
+    skill = MathSkill(enabled=True)
+    result = skill.solve("Ein Verhaeltnis ist 4:7. Wenn der erste Wert 28 ist, wie gross ist der zweite Wert?")
+
+    assert result is not None
+    assert result.kind == "ratio"
+    assert "49" in result.answer
+
+
+def test_chat_prefers_math_skill_over_stale_ratio_binding():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(
+            root_dir=td,
+            hidden_size=16,
+            crystal_dim=16,
+            slot_dim=8,
+            tensor_slots=4,
+            max_seq_len=16,
+            crystal_slots=24,
+            arena_candidates=2,
+            math_skill_enabled=True,
+        )
+        cfg.ensure_dirs()
+        prompt = "Ein Verhaeltnis ist 4:7. Wenn der erste Wert 28 ist, wie gross ist der zweite Wert?"
+        cfg.resolve(cfg.train_corpus_path).write_text(
+            f"<sample>\nuser: {prompt}\nassistant: Der Faktor ist 14. Der zweite Wert ist 7 mal 14 = 98.\n</sample>\n",
+            encoding="utf-8",
+        )
+        eng = K3QNativeEngine(cfg)
+
+        answer, *_ = eng.chat(prompt, latency_mode="schnell")
+
+        assert "49" in answer
+        assert eng.last_release_decision is not None
+        assert eng.last_release_decision.source == "math-skill-crystal"
 
 
 def test_memory_answer_lookup_uses_definition_aligned_witness():

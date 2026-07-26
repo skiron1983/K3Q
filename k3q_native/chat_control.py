@@ -181,6 +181,8 @@ class ChatControl:
         cfg = self.policy.get("correction")
         if not isinstance(cfg, dict) or not bool(cfg.get("enabled", True)):
             return None
+        if ":" not in text and re.match(r"(?iu)^\s*(?:wie|was|warum|wann|wo|welche\w*)\b", text):
+            return None
         patterns = cfg.get("patterns")
         if not isinstance(patterns, list) or not self._matches_any(text, patterns):
             return None

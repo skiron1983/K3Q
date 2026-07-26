@@ -46,6 +46,7 @@ class MathSkill:
             self._solve_order_of_operations,
             self._solve_fraction,
             self._solve_linear_equation,
+            self._solve_ratio,
             self._solve_geometry_and_words,
         ):
             result = solver(text)
@@ -257,6 +258,27 @@ class MathSkill:
         rhs = c - b if match.group(2) == "plus" else c + b
         x = rhs / a
         return MathSkillResult(f"{self._fmt(a)}x {match.group(2)} {self._fmt(b)} = {self._fmt(c)}. Also {self._fmt(a)}x = {self._fmt(rhs)}. Daher x = {self._fmt(x)}.", "linear_equation", notes=("guarded-equation",))
+
+    def _solve_ratio(self, text: str) -> Optional[MathSkillResult]:
+        n = self._NUMBER
+        match = self._match(rf"ein verhaeltnis ist {n}\s*:\s*{n} wenn der erste wert {n} ist,?\s*wie gross ist der zweite wert", text)
+        if not match:
+            return None
+        nums = self._numbers(match.group(1), match.group(2), match.group(3))
+        if nums is None:
+            return None
+        first_ratio, second_ratio, first_value = nums
+        if first_ratio == 0:
+            return None
+        factor = first_value / first_ratio
+        second_value = second_ratio * factor
+        if abs(factor) > self.max_abs_value or abs(second_value) > self.max_abs_value:
+            return None
+        return MathSkillResult(
+            f"Der Faktor ist {self._fmt(factor)}. Der zweite Wert ist {self._fmt(second_ratio)} mal {self._fmt(factor)} = {self._fmt(second_value)}.",
+            "ratio",
+            notes=("guarded-ratio",),
+        )
 
     def _solve_geometry_and_words(self, text: str) -> Optional[MathSkillResult]:
         n = self._NUMBER

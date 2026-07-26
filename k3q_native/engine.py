@@ -407,7 +407,7 @@ class K3QNativeEngine:
         # One short missing token can be a legitimate grammatical rewrite. Longer
         # or multiple missing source tokens indicate that the answer changed the
         # sentence content instead of only correcting it.
-        if len(missing) >= 2 or any(len(token) >= 5 for token in missing):
+        if len(missing) >= 2 or any(token not in _ANSWER_STOP_TERMS for token in missing):
             return ["correction-content-drift"]
         return []
 
@@ -1053,7 +1053,7 @@ class K3QNativeEngine:
         words = re.findall(r"[^\W\d_]{2,}", low_answer, flags=re.UNICODE)
         if 3 <= len(words) <= 8:
             has_predicate = any(
-                w in {"bin", "bist", "ist", "sind", "war", "waren", "wird", "werden", "hat", "haben", "kann", "koennen", "können"}
+                w in {"bin", "bist", "ist", "sind", "war", "waren", "wird", "werden", "hat", "haben", "kann", "koennen", "können", "moechte", "möchte", "moechten", "möchten"}
                 or (len(w) >= 4 and w.endswith(("t", "en")))
                 for w in words[1:]
             )
@@ -1452,13 +1452,13 @@ class K3QNativeEngine:
                 and control_candidate.intent in _PREEMPTIVE_CHAT_CONTROL_INTENTS
             ):
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
-            bound_answer = self._clean_prompt_binding(user_text)
-            if bound_answer:
-                return self._binding_fast_release(user_text, bound_answer, pre_safety)
             if self.math_skill is not None:
                 math_result = self.math_skill.solve(user_text)
                 if math_result is not None:
                     return self._math_skill_release(user_text, math_result, pre_safety)
+            bound_answer = self._clean_prompt_binding(user_text)
+            if bound_answer:
+                return self._binding_fast_release(user_text, bound_answer, pre_safety)
             if control_candidate is not None and control_candidate.preemptive:
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
             if control_candidate is not None and control_candidate.intent == "unknown_definition":
