@@ -318,7 +318,14 @@ class K3QNativeEngine:
         return text
 
     def _is_correction_prompt(self, text: str) -> bool:
-        return bool(_CORRECTION_INTENT_RE.search(text or ""))
+        value = " ".join((text or "").strip().split())
+        if not _CORRECTION_INTENT_RE.search(value):
+            return False
+        # A question about spelling or grammar is not necessarily a request to
+        # rewrite the question text itself.
+        if ":" not in value and re.match(r"(?iu)^\s*(?:wie|was|warum|wann|wo|welche\w*)\b", value):
+            return False
+        return True
 
     def _correction_payload(self, text: str) -> str:
         value = " ".join((text or "").strip().split())
@@ -371,6 +378,16 @@ class K3QNativeEngine:
                         return True
         return False
 
+    def _correction_token_rewrite_supported(self, source_token: str, answer_tokens: List[str]) -> bool:
+        if len(source_token) > 5 or source_token not in _ANSWER_STOP_TERMS:
+            return False
+        for answer_token in answer_tokens:
+            if len(answer_token) > 5 or answer_token not in _ANSWER_STOP_TERMS:
+                continue
+            if source_token[:1] == answer_token[:1] and SequenceMatcher(None, source_token, answer_token).ratio() >= 0.45:
+                return True
+        return False
+
     def _correction_content_flags(self, user_text: str, answer: str) -> List[str]:
         if not self._is_correction_prompt(user_text):
             return []
@@ -383,6 +400,7 @@ class K3QNativeEngine:
             token
             for token in source_tokens
             if not self._correction_token_supported(token, answer_tokens)
+            and not self._correction_token_rewrite_supported(token, answer_tokens)
         ]
         if not missing:
             return []

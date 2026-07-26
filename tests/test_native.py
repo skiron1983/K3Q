@@ -207,6 +207,47 @@ def test_correction_quality_flags_content_drift_generically():
         assert "correction-content-drift" in eng._native_output_quality_flags(bad, bad, user_text=prompt)
 
 
+def test_correction_quality_allows_short_grammar_rewrite():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(
+            root_dir=td,
+            hidden_size=16,
+            crystal_dim=16,
+            slot_dim=8,
+            tensor_slots=4,
+            max_seq_len=16,
+            crystal_slots=24,
+            arena_candidates=2,
+        )
+        eng = K3QNativeEngine(cfg)
+        prompt = "Korrigiere Grammatik: Das Modell haben gelernt."
+        good = "Das Modell hat gelernt."
+        bad = "Das System hat reagiert."
+
+        assert "correction-content-drift" not in eng._native_output_quality_flags(good, good, user_text=prompt)
+        assert "correction-content-drift" in eng._native_output_quality_flags(bad, bad, user_text=prompt)
+
+
+def test_spelling_topic_question_is_not_correction_prompt():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(
+            root_dir=td,
+            hidden_size=16,
+            crystal_dim=16,
+            slot_dim=8,
+            tensor_slots=4,
+            max_seq_len=16,
+            crystal_slots=24,
+            arena_candidates=2,
+        )
+        eng = K3QNativeEngine(cfg)
+        prompt = "Wie sollte K3Q mit Rechtschreibfehlern umgehen?"
+        answer = "K3Q sollte Rechtschreibfehler tolerant verstehen, die Absicht erkennen und bei Korrekturaufgaben nur den Text verbessern."
+
+        assert not eng._is_correction_prompt(prompt)
+        assert "correction-content-drift" not in eng._native_output_quality_flags(answer, answer, user_text=prompt)
+
+
 def test_prompt_binding_prefers_correction_that_preserves_content():
     with tempfile.TemporaryDirectory() as td:
         cfg = K3QNativeConfig(
