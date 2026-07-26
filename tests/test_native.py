@@ -2608,6 +2608,39 @@ def test_v174_engine_releases_math_skill_before_unknown_definition(tmp_path):
     assert "MathSkill" in tachyon
 
 
+def test_v174_math_skill_linear_equation_is_not_flagged_as_sentence_fragment(tmp_path):
+    cfg = K3QNativeConfig(
+        root_dir=tmp_path,
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=32,
+        crystal_slots=48,
+        num_phases=4,
+        arena_candidates=2,
+        immune_loops=1,
+        math_skill_enabled=True,
+        chat_control_enabled=True,
+        chat_control_policy_path=str(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json"),
+    )
+    engine = K3QNativeEngine(cfg)
+
+    answer, *_ = engine.chat("Loese nach x: 7x minus 86 = 285.", latency_mode="schnell")
+    flags = engine._native_output_quality_flags(
+        answer,
+        answer,
+        user_text="Loese nach x: 7x minus 86 = 285.",
+        witness_text=answer,
+        enforce_topic=False,
+    )
+
+    assert answer == "7x minus 86 = 285. Also 7x = 371. Daher x = 53."
+    assert "satzfragment" not in flags
+    assert engine.last_release_decision is not None
+    assert engine.last_release_decision.released
+
+
 def test_v173_chat_control_handles_casual_and_capability_without_binding(tmp_path):
     from k3q_native.chat_control import ChatControl
 

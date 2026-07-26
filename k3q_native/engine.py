@@ -973,6 +973,16 @@ class K3QNativeEngine:
             answer = answer[: marker.start()].strip()
         return answer
 
+    def _looks_like_formal_math_answer(self, text: str) -> bool:
+        value = " ".join((text or "").split())
+        if not value or not re.search(r"\d", value):
+            return False
+        if "=" in value and re.search(r"(?i)\bx\s*=", value):
+            return True
+        if "=" in value and re.search(r"(?i)\b(plus|minus|mal|geteilt|prozent|faktor|flaeche|fläche)\b", value):
+            return True
+        return bool(re.fullmatch(r"[-+]?\d+(?:[.,]\d+)?\s+ist\s+(?:groesser|größer|kleiner)\.?", value, flags=re.IGNORECASE))
+
     def _definition_topic(self, user_text: str) -> str:
         value = self._strip_short_instruction_prefix(user_text or "")
         match = _DEFINITION_PROMPT_RE.match(value)
@@ -998,6 +1008,7 @@ class K3QNativeEngine:
         answer = answer or ""
         stripped = answer.strip()
         low_answer = stripped.lower()
+        formal_math_answer = self._looks_like_formal_math_answer(stripped)
         if len(stripped) < 8:
             flags.append("zu kurz")
         if any(bad in answer for bad in ["�", "ï¿½", "Ãƒ", "Ã‚", "Ã¢"]):
@@ -1028,7 +1039,7 @@ class K3QNativeEngine:
                 or (len(w) >= 4 and w.endswith(("t", "en")))
                 for w in words[1:]
             )
-            if not has_predicate and "satzfragment" not in flags:
+            if not has_predicate and not formal_math_answer and "satzfragment" not in flags:
                 flags.append("satzfragment")
         if len(words) >= 16:
             unique_ratio = len(set(words)) / max(1, len(words))
