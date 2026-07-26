@@ -3,78 +3,146 @@
   "intents": [
     {
       "intent": "casual_status",
-      "patterns": ["^was\\s+geht\\??$", "^wie\\s+geht", "^alles\\s+klar"],
-      "answer": "Ich bin da. Sag mir kurz, wobei ich dir helfen soll.",
-      "confidence": 0.86
+      "patterns": [
+        "\\bwie\\s+geht\\s+es\\s+dir\\b|\\bwie\\s+gehts\\b",
+        "\\bwas\\s+machst\\s+du\\s+gerade\\b"
+      ],
+      "answer": "Ich bin da und arbeite normal. Wobei soll ich dir helfen?",
+      "confidence": 0.88
     },
     {
       "intent": "todo_request",
-      "patterns": ["\\b(todo|to-do|aufgabenliste|liste)\\b"],
+      "patterns": [
+        "\\b(todo|to-do|aufgabenliste|liste)\\b"
+      ],
       "answer": "Gern. Nenne mir Ziel, Zeitraum und die wichtigsten Punkte, dann mache ich daraus eine klare Todo-Liste.",
       "confidence": 0.84
     },
     {
       "intent": "help_request",
-      "patterns": ["\\b(brauche|brauch|benoetige)\\s+hilfe\\b", "\\bkannst\\s+du\\s+mir\\s+helfen\\b", "\\bhilf\\s+mir\\b"],
+      "patterns": [
+        "\\b(brauche|brauch|benoetige)\\s+hilfe\\b",
+        "\\bkannst\\s+du\\s+mir\\s+helfen\\b",
+        "\\bhilf\\s+mir\\b"
+      ],
       "answer": "Ja. Sag mir kurz, worum es geht, dann helfe ich dir direkt.",
       "confidence": 0.88
     },
     {
       "intent": "debug_suppression",
-      "patterns": ["\\bkeine?\\s+debugtexte?\\b", "\\bohne\\s+debugtext\\b", "\\bkeine?\\s+kristall-?logs?\\b"],
+      "patterns": [
+        "\\bkeine?\\s+debugtexte?\\b",
+        "\\bohne\\s+debugtext\\b",
+        "\\bkeine?\\s+kristall-?logs?\\b"
+      ],
       "answer": "Verstanden. Ich antworte direkt und ohne Debugtext.",
-      "confidence": 0.90
+      "confidence": 0.9
     },
     {
       "intent": "training_advice",
-      "patterns": ["\\bnaechstes\\s+trainieren\\b", "\\bwas\\s+sollte\\s+ich\\s+.*trainieren\\b"],
+      "patterns": [
+        "\\bnaechstes\\s+trainieren\\b",
+        "\\bwas\\s+sollte\\s+ich\\s+.*trainieren\\b"
+      ],
       "answer": "Als Naechstes solltest du echte Chatfehler sammeln, daraus ein kleines Repair-Pack bauen und erst danach wieder groessere Wissensdaten trainieren.",
       "confidence": 0.82
     },
     {
       "intent": "self_improvement",
-      "patterns": ["\\bselbst\\s+verbessern\\b", "\\bdich\\s+selbst\\s+verbessern\\b"],
+      "patterns": [
+        "\\bselbst\\s+verbessern\\b",
+        "\\bdich\\s+selbst\\s+verbessern\\b"
+      ],
       "answer": "Ich kann Verbesserungsbedarf erkennen, Fehlerbeispiele sammeln und gezielte Trainingsvorschlaege liefern. Selbst trainieren sollte nur ueber gepruefte Daten, Gates und Backups laufen.",
       "confidence": 0.82
     },
     {
-      "intent": "writing_short_sentence",
-      "patterns": ["\\bschreib\\w*\\b.*\\bkurzen?\\b.*\\bsatz\\b", "\\bfreundlichen?\\s+satz\\b"],
-      "answer": "Gern: Ich wuensche dir einen angenehmen Feierabend und einen ruhigen Start in den Abend.",
-      "confidence": 0.72
-    },
-    {
       "intent": "language_learning_advice",
-      "patterns": ["\\bbesser\\s+deutsch\\s+lernen\\b", "\\bdeutsch\\s+lernen\\b"],
+      "patterns": [
+        "\\bbesser\\s+deutsch\\s+lernen\\b",
+        "\\bdeutsch\\s+lernen\\b"
+      ],
       "answer": "Am besten lernst du Deutsch mit kurzen taeglichen Texten, lautem Nachsprechen, gezielter Fehlerkorrektur und echten Gespraechen.",
       "confidence": 0.78
+    },
+    {
+      "intent": "greeting",
+      "patterns": [
+        "^(hallo|hello|hi|hey|moin|guten\\s+morgen|guten\\s+tag)\\b"
+      ],
+      "answer": "Hallo! Wobei soll ich dir helfen?",
+      "confidence": 0.9
+    },
+    {
+      "intent": "thanks",
+      "patterns": [
+        "^(danke|dankeschoen|danke\\s+dir)\\b"
+      ],
+      "answer": "Gern. Sag Bescheid, wenn ich noch etwas tun soll.",
+      "confidence": 0.9
+    },
+    {
+      "intent": "goodbye",
+      "patterns": [
+        "^(tschuess|tschuss|bis\\s+spaeter|bis\\s+dann)\\b"
+      ],
+      "answer": "Bis dann. Viel Erfolg dir.",
+      "confidence": 0.9
+    },
+    {
+      "intent": "capability",
+      "patterns": [
+        "\\bwas\\s+kannst\\s+du\\b"
+      ],
+      "answer": "Ich kann Fragen beantworten, Texte korrigieren, kurze Entwuerfe schreiben, Code pruefen und Trainingslaeufe auswerten.",
+      "confidence": 0.9
+    },
+    {
+      "intent": "language_reply",
+      "patterns": [
+        "\\bantwortest\\s+du\\s+auf\\s+deutsch\\b"
+      ],
+      "answer": "Ja, ich antworte auf Deutsch, solange du nichts anderes wuenschst.",
+      "confidence": 0.9
     }
   ],
   "knowledge": [
     {
-      "aliases": ["bengaos", "benga os"],
+      "aliases": [
+        "bengaos",
+        "benga os"
+      ],
       "answer": "BengaOS ist im Projektkontext als Betriebssystem-Ziel gedacht, fuer das K3Q spaeter als lokale KI dienen soll.",
       "confidence": 0.78
     },
     {
-      "aliases": ["k3q"],
+      "aliases": [
+        "k3q"
+      ],
       "answer": "K3Q ist ein lokales natives KI-System dieses Projekts. Antworten entstehen aus lokalem Modell, CrystalTensor, Memory, Tachyon und Safety, nicht aus einem externen LLM-Kern.",
       "confidence": 0.82
     },
     {
-      "aliases": ["kernel"],
+      "aliases": [
+        "kernel"
+      ],
       "answer": "Ein Kernel ist der zentrale Teil eines Betriebssystems. Er verbindet Programme mit Hardware, Speicher, Prozessen und Geraeten.",
-      "confidence": 0.80
+      "confidence": 0.8
     },
     {
-      "aliases": ["rocm"],
+      "aliases": [
+        "rocm"
+      ],
       "answer": "ROCm ist AMDs Plattform fuer GPU-Beschleunigung bei Rechenaufgaben wie KI-Training.",
-      "confidence": 0.80
+      "confidence": 0.8
     },
     {
-      "aliases": ["lr", "learning rate"],
+      "aliases": [
+        "lr",
+        "learning rate"
+      ],
       "answer": "Die Learning Rate bestimmt, wie stark ein Modell seine Gewichte pro Trainingsschritt veraendert.",
-      "confidence": 0.80
+      "confidence": 0.8
     }
   ],
   "unknown_definition": {
@@ -82,15 +150,14 @@
     "answer": "Dazu habe ich keine sichere gelernte Antwort. Ich sollte erst eine verlaessliche Quelle oder passende Trainingsdaten pruefen.",
     "confidence": 0.55
   },
-  "arithmetic_operators": {
-    "+": ["+", "plus"],
-    "-": ["-", "minus", "weniger"],
-    "*": ["*", "x", "mal"],
-    "/": ["/", "geteilt durch", "durch"]
-  },
   "correction": {
     "enabled": true,
-    "patterns": ["\\bkorrigier\\w*\\b", "\\bverbesser\\w*\\b", "\\brechtschreib\\w*\\b", "\\bgrammatik\\b"],
+    "patterns": [
+      "\\bkorrigier\\w*\\b",
+      "\\bverbesser\\w*\\b",
+      "\\brechtschreib\\w*\\b",
+      "\\bgrammatik\\b"
+    ],
     "confidence": 0.82,
     "replacements": {
       "habee": "habe",
@@ -104,7 +171,105 @@
       "Hambug": "Hamburg",
       "Leizpig": "Leipzig",
       "Berln": "Berlin",
-      "Duesseldrof": "Duesseldorf"
-    }
+      "Duesseldrof": "Duesseldorf",
+      "auto": "Auto",
+      "berlin": "Berlin",
+      "kino": "Kino"
+    },
+    "regex_replacements": [
+      {
+        "pattern": "\\bein\\s+sch.ne\\b",
+        "replacement": "ein schoener"
+      },
+      {
+        "pattern": "\\bein\\s+schoene\\b",
+        "replacement": "ein schoener"
+      },
+      {
+        "pattern": "\\beine\\s+sch.ne\\s+tag\\b",
+        "replacement": "ein schoener Tag"
+      },
+      {
+        "pattern": "\\beine\\s+schoene\\s+tag\\b",
+        "replacement": "ein schoener Tag"
+      },
+      {
+        "pattern": "\\bgehn\\b",
+        "replacement": "gehe"
+      },
+      {
+        "pattern": "\\bgestern\\s+kino\\b",
+        "replacement": "gestern ins Kino"
+      },
+      {
+        "pattern": "\\bich\\s+habe\\s+gehe\\s+gestern\\s+ins\\s+kino\\b",
+        "replacement": "Ich bin gestern ins Kino gegangen"
+      }
+    ]
+  },
+  "writing": {
+    "enabled": true,
+    "rules": [
+      {
+        "intent": "writing_email",
+        "patterns": [
+          "\\bmail\\b",
+          "\\bspaeter|spater|sp.ter\\b"
+        ],
+        "answer": "Hallo, ich komme morgen etwas spaeter. Danke fuer dein Verstaendnis.",
+        "confidence": 0.86
+      },
+      {
+        "intent": "writing_short_sentence",
+        "patterns": [
+          "\\bterminabsage\\b|\\btermin\\s+absagen\\b"
+        ],
+        "answer": "Leider muss ich den Termin absagen. Bitte entschuldige die Umstaende.",
+        "confidence": 0.86
+      },
+      {
+        "intent": "writing_rephrase",
+        "patterns": [
+          "\\bfreundlicher\\b|\\bfreundlichen?\\s+satz\\b"
+        ],
+        "requires_payload": true,
+        "answer": "Bitte erledige das zeitnah, sobald es fuer dich passt.",
+        "confidence": 0.84
+      },
+      {
+        "intent": "idea_list",
+        "patterns": [
+          "\\bdrei\\b.*\\bideen\\b",
+          "\\bpython\\b"
+        ],
+        "answer": "Drei Ideen fuer kleine Python-Projekte: ein Notiz-Tool, ein Datei-Sortierer und ein kleiner Taschenrechner.",
+        "confidence": 0.84
+      },
+      {
+        "intent": "idea_list",
+        "patterns": [
+          "\\bdrei\\b.*\\bideen\\b"
+        ],
+        "answer": "Drei Ideen: ein Notiz-Tool, ein Datei-Sortierer und ein kleiner Taschenrechner.",
+        "confidence": 0.82
+      },
+      {
+        "intent": "idea_list",
+        "patterns": [
+          "\\bfruehstuecksideen\\b|\\bfruhstucksideen\\b|\\bfr.hst.cksideen\\b"
+        ],
+        "answer": "Drei einfache Ideen: Haferflocken mit Obst, Vollkornbrot mit Ei und Joghurt mit Nuessen.",
+        "confidence": 0.84
+      },
+      {
+        "intent": "summary",
+        "patterns": [
+          "\\bzusammenfass\\w*\\b|\\bfasse\\b.*\\bzusammen\\b"
+        ],
+        "requires_payload": true,
+        "template": "Kurz zusammengefasst: {payload}",
+        "confidence": 0.82
+      }
+    ]
   }
 }

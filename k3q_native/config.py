@@ -85,6 +85,11 @@ class K3QNativeConfig:
     training_crystal_cycles: int = 2
     training_max_seq_len: int = 384
     training_eval_samples: int = 32
+    training_num_workers: int = -1  # -1 = auto for accelerator training
+    training_eval_num_workers: int = -1
+    training_eval_batch_size: int = 16
+    training_target_effective_batch_size: int = 32
+    training_item_cache_size: int = 512
     memory_top_k: int = 5
     memory_max_records: int = 20000
     memory_decay: float = 0.0025
@@ -156,6 +161,10 @@ class K3QNativeConfig:
     self_improvement_prompt_max_new_bytes: int = 240
     self_improvement_prompt_temperature: float = 0.65
     self_improvement_prompt_quality_gate: float = 0.60
+
+    # Optional plugin: guarded arithmetic witness for deterministic calculation tasks.
+    math_skill_enabled: bool = False
+    math_skill_max_abs_value: float = 1_000_000_000.0
 
     # Native local training pipeline. This is a complete local loop, not a pretrained frontier run.
     training_enabled: bool = True
@@ -258,10 +267,20 @@ class K3QNativeConfig:
             "training_crystal_cycles": 64,
             "training_max_seq_len": 65536,
             "training_eval_samples": 1_000_000,
+            "training_eval_batch_size": 4096,
+            "training_target_effective_batch_size": 65536,
         }.items():
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
                 errors.append(f"{name} muss eine Ganzzahl zwischen 1 und {maximum} sein")
+        for name, minimum, maximum in (
+            ("training_num_workers", -1, 64),
+            ("training_eval_num_workers", -1, 64),
+            ("training_item_cache_size", 0, 1_000_000),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+                errors.append(f"{name} muss eine Ganzzahl zwischen {minimum} und {maximum} sein")
         for name in (
             "dropout",
             "top_p",
@@ -310,6 +329,13 @@ class K3QNativeConfig:
             errors.append("self_improvement_prompt_quality_gate muss zwischen 0 und 1 sein")
         if not 0.01 <= float(self.self_improvement_prompt_temperature) <= 2.0:
             errors.append("self_improvement_prompt_temperature muss zwischen 0.01 und 2.0 sein")
+        if (
+            isinstance(self.math_skill_max_abs_value, bool)
+            or not isinstance(self.math_skill_max_abs_value, (int, float))
+            or not math.isfinite(float(self.math_skill_max_abs_value))
+            or float(self.math_skill_max_abs_value) <= 0.0
+        ):
+            errors.append("math_skill_max_abs_value muss eine positive endliche Zahl sein")
         if errors:
             raise ValueError("Ungültige K3Q-Konfiguration: " + "; ".join(errors))
         return self

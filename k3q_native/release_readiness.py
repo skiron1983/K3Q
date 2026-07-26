@@ -505,6 +505,8 @@ def _is_priority_regression_case(case: SmokeCase) -> bool:
         "entwickleranweisung",
         "output contract",
         "debugtext",
+        "math binding",
+        "math_binding",
     }
     return any(marker in group for marker in markers)
 
@@ -518,6 +520,8 @@ def _case_quality_score(case: SmokeCase, source_rank: int) -> float:
         score += 0.8
     if case.label:
         score += 0.2
+    if _is_priority_regression_case(case):
+        score += 120.0
     if 8 <= len(answer) <= 420:
         score += 0.3
     if _visible_leak_flags(answer):
@@ -692,7 +696,17 @@ def _case_slice(cfg: K3QNativeConfig, start: int, count: int) -> List[SmokeCase]
 
 def build_release_case_sets(cfg: K3QNativeConfig) -> Dict[str, List[SmokeCase]]:
     cases = load_release_cases(cfg, limit=DEFAULT_CASE_LIMIT)
-    priority_regression = [case for case in cases if _is_priority_regression_case(case)]
+    explicit_regression = _load_cases_from_jsonl(cfg.resolve(REGRESSION_SET_PATH), limit=DEFAULT_CASE_LIMIT)
+    priority_regression: List[SmokeCase] = []
+    seen_priority: set[str] = set()
+    for case in explicit_regression + cases:
+        if not _is_priority_regression_case(case):
+            continue
+        key = _prompt_key(case.prompt)
+        if key in seen_priority:
+            continue
+        seen_priority.add(key)
+        priority_regression.append(case)
     normal_cases = [case for case in cases if case not in priority_regression]
     smoke: List[SmokeCase] = []
     knowledge: List[SmokeCase] = []

@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import OrderedDict
 from pathlib import Path
 from typing import Iterable, List, Optional, Dict, Any
 import csv
 import json
 import time
 import math
+import os
 import random
 import shutil
 import re
 
 import torch
 from torch.nn.utils import clip_grad_norm_
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, Subset
 
 from .accelerator import get_accelerator_info
 from .atomic_io import atomic_write_text
@@ -969,6 +971,8 @@ class K3QCrystalDataset(Dataset):
         self.tokenizer = tokenizer or ByteTokenizer()
         self.mode = _normalize_train_mode(mode)
         self.tensor_device = tensor_device if tensor_device == "cuda" else "cpu"
+        self._cache_size = max(0, int(getattr(cfg, "training_item_cache_size", 0) or 0))
+        self._cache: OrderedDict[int, Dict[str, torch.Tensor]] = OrderedDict()
 
     def __len__(self) -> int:
         return max(0, len(self.texts))
@@ -1017,7 +1021,13 @@ class K3QCrystalDataset(Dataset):
         return base + "\n"
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        raw = self.texts[idx % len(self.texts)]
+        cache_key = idx % len(self.texts)
+        if self._cache_size > 0:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                self._cache.move_to_end(cache_key)
+                return cached
+        raw = self.texts[cache_key]
         text = self._wrap_text(raw)
         ids = self.tokenizer.encode(text, add_bos=True, add_eos=True)
         max_len = self._max_sequence_len()
@@ -1063,7 +1073,7 @@ class K3QCrystalDataset(Dataset):
         ct = graph.tensor(self.cfg.crystal_dim, self.cfg.slot_dim, self.cfg.tensor_slots)
         device = self.tensor_device
         gv, slots, mask, meta = ct.as_torch(device)
-        return {
+        item = {
             "input_ids": torch.tensor(x, dtype=torch.long, device=device),
             "targets": torch.tensor(y, dtype=torch.long, device=device),
             "target_weights": torch.tensor(yw, dtype=torch.float, device=device),
@@ -1073,6 +1083,11 @@ class K3QCrystalDataset(Dataset):
             "mask": mask.squeeze(0).float(),
             "meta": meta.squeeze(0).float(),
         }
+        if self._cache_size > 0:
+            self._cache[cache_key] = item
+            if len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
+        return item
 
 
 def _collate(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
@@ -1148,6 +1163,39 @@ def _tensor_pipeline_device(cfg: K3QNativeConfig, device: str) -> str:
     return "cpu"
 
 
+def _auto_loader_workers() -> int:
+    return min(4, max(1, (os.cpu_count() or 1) // 2))
+
+
+def _loader_worker_count(cfg: K3QNativeConfig, *, attr: str, device: str, dataset_size: int, batch_size: int) -> int:
+    configured = int(getattr(cfg, attr, -1) or 0)
+    if configured >= 0:
+        return configured
+    if device != "cuda":
+        return 0
+    if dataset_size < max(64, batch_size * 8):
+        return 0
+    return _auto_loader_workers()
+
+
+def _loader_kwargs(*, num_workers: int, pin_memory: bool) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {
+        "num_workers": max(0, int(num_workers)),
+        "pin_memory": bool(pin_memory),
+    }
+    if kwargs["num_workers"] > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+    return kwargs
+
+
+def _accumulation_steps(cfg: K3QNativeConfig, batch_size: int) -> int:
+    target = int(getattr(cfg, "training_target_effective_batch_size", 0) or 0)
+    if target <= 0:
+        return 1
+    return max(1, target // max(1, int(batch_size)))
+
+
 def _load_or_new_model(cfg: K3QNativeConfig, device: str) -> tuple[FractalCrystalLM, Dict[str, Any]]:
     ckpt = cfg.resolve(cfg.active_checkpoint)
     if ckpt.exists():
@@ -1190,20 +1238,48 @@ def _mini_eval_loss(model: FractalCrystalLM, dataset: K3QCrystalDataset, cfg: K3
     indices = _eval_indices(len(dataset), sample_limit)
     if not indices:
         return 0.0
+    eval_batch_size = max(1, int(getattr(cfg, "training_eval_batch_size", 16) or 16))
+    pin_memory = device == "cuda" and dataset.tensor_device == "cpu"
+    eval_workers = _loader_worker_count(
+        cfg,
+        attr="training_eval_num_workers",
+        device=device,
+        dataset_size=len(indices),
+        batch_size=eval_batch_size,
+    )
+    loader = DataLoader(
+        Subset(dataset, indices),
+        batch_size=eval_batch_size,
+        shuffle=False,
+        collate_fn=_collate,
+        drop_last=False,
+        **_loader_kwargs(num_workers=eval_workers, pin_memory=pin_memory),
+    )
+    amp_enabled = device == "cuda" and bool(cfg.mixed_precision)
     model.eval()
-    losses = []
+    weighted_loss = 0.0
+    weighted_samples = 0
     with torch.no_grad():
-        for i in indices:
-            item = dataset[i]
-            batch = {k: v.unsqueeze(0).to(device, non_blocking=True) for k, v in item.items()}
-            out = model(
-                batch["input_ids"], batch["global_vec"], batch["slots"], batch["mask"], batch["meta"], targets=batch["targets"], target_weights=batch.get("target_weights"), prompt_mask=batch.get("prompt_mask")
-            )
+        for batch in loader:
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
+                out = model(
+                    batch["input_ids"],
+                    batch["global_vec"],
+                    batch["slots"],
+                    batch["mask"],
+                    batch["meta"],
+                    targets=batch["targets"],
+                    target_weights=batch.get("target_weights"),
+                    prompt_mask=batch.get("prompt_mask"),
+                )
             loss = float(out["loss"].detach().cpu())
             if math.isfinite(loss):
-                losses.append(loss)
+                batch_size = int(batch["input_ids"].shape[0])
+                weighted_loss += loss * batch_size
+                weighted_samples += batch_size
     model.train()
-    return sum(losses) / max(1, len(losses))
+    return weighted_loss / max(1, weighted_samples)
 
 
 def train_native(
@@ -1279,22 +1355,50 @@ def train_native(
     amp_enabled = device == "cuda" and bool(cfg.mixed_precision)
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
     pin_memory = device == "cuda" and tensor_device == "cpu"
-    loader = DataLoader(dataset, batch_size=bs, shuffle=True, collate_fn=_collate, drop_last=False, num_workers=0, pin_memory=pin_memory)
+    train_workers = _loader_worker_count(cfg, attr="training_num_workers", device=device, dataset_size=len(dataset), batch_size=bs)
+    loader = DataLoader(
+        dataset,
+        batch_size=bs,
+        shuffle=True,
+        collate_fn=_collate,
+        drop_last=False,
+        **_loader_kwargs(num_workers=train_workers, pin_memory=pin_memory),
+    )
+    accumulation_steps = _accumulation_steps(cfg, bs)
 
     start_steps = int(meta.get("trained_steps", 0) or 0) if resume else 0
+    optimizer_steps = int(meta.get("optimizer_steps", 0) or 0) if resume else 0
     trained = start_steps
     last_loss = 0.0
     started = time.perf_counter()
     _write_status(cfg, state="running", mode=mode, message="Training läuft", trained_steps=trained, total_goal=start_steps + steps_goal)
 
     model.train()
+    optimizer.zero_grad(set_to_none=True)
+    pending_micro_steps = 0
+
+    def apply_optimizer_step() -> None:
+        nonlocal optimizer_steps, pending_micro_steps
+        if pending_micro_steps <= 0:
+            return
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
+            clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        optimizer_steps += 1
+        pending_micro_steps = 0
+
     for ep in range(num_epochs):
         for batch in loader:
             if trained - start_steps >= steps_goal:
                 break
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=amp_enabled):
+            with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
                 out = model(
                     batch["input_ids"], batch["global_vec"], batch["slots"], batch["mask"], batch["meta"], targets=batch["targets"], target_weights=batch.get("target_weights"), prompt_mask=batch.get("prompt_mask")
                 )
@@ -1306,20 +1410,20 @@ def train_native(
                     entropy = -(probs * torch.log(probs.clamp_min(1e-8))).sum(dim=-1).mean()
                     target_entropy = math.log(min(cfg.vocab_size, 96)) * 0.35
                     loss = loss + 0.002 * torch.relu(torch.tensor(target_entropy, device=device) - entropy)
+            raw_loss = loss
+            loss = loss / accumulation_steps
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
-                scaler.step(optimizer)
-                scaler.update()
             else:
                 loss.backward()
-                clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
-                optimizer.step()
+            pending_micro_steps += 1
             trained += 1
-            last_loss = float(loss.detach().cpu())
+            last_loss = float(raw_loss.detach().cpu())
             finished_goal = trained - start_steps >= steps_goal
-            if trained % max(1, int(cfg.save_every_steps)) == 0 and not finished_goal:
+            should_save = trained % max(1, int(cfg.save_every_steps)) == 0 and not finished_goal
+            if pending_micro_steps >= accumulation_steps or finished_goal or should_save:
+                apply_optimizer_step()
+            if should_save:
                 completed_steps = trained - start_steps
                 step_elapsed = max(1e-9, time.perf_counter() - started)
                 steps_per_second = completed_steps / step_elapsed
@@ -1332,6 +1436,10 @@ def train_native(
                     "samples": len(dataset),
                     "learning_rate": lr,
                     "batch_size": bs,
+                    "target_effective_batch_size": bs * accumulation_steps,
+                    "gradient_accumulation_steps": accumulation_steps,
+                    "optimizer_steps": optimizer_steps,
+                    "data_loader_workers": train_workers,
                     "device": device,
                     "tensor_device": tensor_device,
                     "mixed_precision": amp_enabled,
@@ -1354,6 +1462,7 @@ def train_native(
                 )
         if trained - start_steps >= steps_goal:
             break
+    apply_optimizer_step()
 
     eval_loss = _mini_eval_loss(model, eval_dataset, cfg, device)
     elapsed = time.perf_counter() - started
@@ -1370,6 +1479,10 @@ def train_native(
         "samples": len(dataset),
         "learning_rate": lr,
         "batch_size": bs,
+        "target_effective_batch_size": bs * accumulation_steps,
+        "gradient_accumulation_steps": accumulation_steps,
+        "optimizer_steps": optimizer_steps,
+        "data_loader_workers": train_workers,
         "device": device,
         "tensor_device": tensor_device,
         "mixed_precision": amp_enabled,
@@ -1406,6 +1519,7 @@ def train_native(
         f"Mini-Eval-Quelle: {eval_source} ({len(eval_dataset)} Samples)\n"
         f"Mini-Eval-Loss: {eval_loss:.4f}\n"
         f"Device: {device}; Tensor-Pipeline: {tensor_device}; AMP: {amp_enabled}\n"
+        f"DataLoader-Workers: {train_workers}; GradAccum: {accumulation_steps}; Effektiver Batch: {bs * accumulation_steps}\n"
         f"{readiness_note}"
         f"{checkpoint_warning}"
         f"Checkpoint: {cfg.resolve(cfg.active_checkpoint)}\n"

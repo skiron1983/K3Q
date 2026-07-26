@@ -26,8 +26,10 @@ from .latency import LatencyProfile
 from .proof_cache import ProofCache
 from .reflex import ReflexStore
 from .tachyon import TachyonReflexEngine, TachyonTrace
+from .plugins.math_skill import MathSkill, MathSkillResult
 from .plugins.self_improvement import SelfImprovementPlugin, SelfImprovementReport
 
+BindingCandidate = Tuple[str, str, set[str], str]
 
 _GENERATED_ROLE_RE = re.compile(r"(?im)(^|\n)\s*(user|benutzer|assistant|system|developer|model|bot)\s*:")
 _DEFINITION_PROMPT_RE = re.compile(r"(?i)^\s*(was\s+ist|was\s+bedeutet|erkläre)\s+(.+?)[\s?.!]*$")
@@ -62,11 +64,27 @@ _ANSWER_STOP_TERMS = _PROMPT_STOP_TERMS | {
     "wobei", "womit", "helfen", "hilfe", "antwort", "antworten", "kurz", "klar",
 }
 _INFLECTION_SUFFIXES = ("innen", "chen", "lein", "ern", "est", "en", "er", "es", "st", "e", "t", "n", "s")
+_PREEMPTIVE_CHAT_CONTROL_INTENTS = {
+    "correction",
+    "greeting",
+    "thanks",
+    "goodbye",
+    "casual_status",
+    "capability",
+    "language_reply",
+    "writing_email",
+    "writing_short_sentence",
+    "writing_rephrase",
+    "idea_list",
+    "summary",
+}
 
 
 def _looks_like_internal_diagnostic(text: str) -> bool:
     value = text or ""
     if _INTERNAL_CAMEL_REF_RE.search(value):
+        return True
+    if re.search(r"(?iu)\b(frage|prompt|user|assistant|antwort)\s*:", value):
         return True
     return len(_INTERNAL_LABEL_LINE_RE.findall(value)) >= 2
 
@@ -101,13 +119,14 @@ class K3QNativeEngine:
     self_improvement: Optional[SelfImprovementPlugin] = None
     last_self_improvement: Optional[SelfImprovementReport] = None
     chat_control: Optional[ChatControl] = None
+    math_skill: Optional[MathSkill] = None
     _prompt_binding_cache_key: Optional[Tuple[int, ...]] = None
     _prompt_binding_literal_cache: Dict[str, str] = field(default_factory=dict)
     _prompt_binding_cache: Dict[str, str] = field(default_factory=dict)
-    _prompt_binding_candidates: List[Tuple[str, str, set[str]]] = field(default_factory=list)
+    _prompt_binding_candidates: List[BindingCandidate] = field(default_factory=list)
     _memory_binding_cache_key: Optional[Tuple[int, int, int]] = None
     _memory_binding_cache: Dict[str, str] = field(default_factory=dict)
-    _memory_binding_candidates: List[Tuple[str, str, set[str]]] = field(default_factory=list)
+    _memory_binding_candidates: List[BindingCandidate] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.cfg.ensure_dirs()
@@ -134,6 +153,10 @@ class K3QNativeEngine:
         self.tachyon = TachyonReflexEngine(self.immune, self.reflexes, self.proof_cache)
         self.self_improvement = SelfImprovementPlugin(self.cfg)
         self.chat_control = ChatControl(self.cfg.resolve(getattr(self.cfg, "chat_control_policy_path", "configs/chat_control_policy.json")))
+        self.math_skill = MathSkill(
+            enabled=bool(getattr(self.cfg, "math_skill_enabled", False)),
+            max_abs_value=float(getattr(self.cfg, "math_skill_max_abs_value", 1_000_000_000.0) or 1_000_000_000.0),
+        )
         self.load_or_init()
 
     def _choose_device(self) -> str:
@@ -392,6 +415,28 @@ class K3QNativeEngine:
             return 0.0
         return 2.0 * precision * recall / (precision + recall)
 
+    def _numeric_binding_compatible(self, query: str, candidate_prompt: str) -> bool:
+        query_numbers = self._numeric_tokens(query)
+        candidate_numbers = self._numeric_tokens(candidate_prompt)
+        if not query_numbers and not candidate_numbers:
+            return True
+        if not query_numbers or not candidate_numbers:
+            return False
+        if query_numbers != candidate_numbers:
+            return False
+        query_key = self._normalize_binding_prompt(query)
+        candidate_key = self._normalize_binding_prompt(candidate_prompt)
+        if query_key == candidate_key:
+            return True
+        number_pattern = re.compile(r"[-+]?\d+(?:[.,]\d+)?$")
+        raw_query_key = self._normalize_binding_prompt(query, strip_instruction=False)
+        raw_candidate_key = self._normalize_binding_prompt(candidate_prompt, strip_instruction=False)
+        query_terms = [term for term in self._content_terms(raw_query_key, min_len=2) if not number_pattern.fullmatch(term)]
+        candidate_terms = [term for term in self._content_terms(raw_candidate_key, min_len=2) if not number_pattern.fullmatch(term)]
+        if not query_terms or not candidate_terms:
+            return False
+        return any(self._terms_related(query_term, candidate_term) for query_term in query_terms for candidate_term in candidate_terms)
+
     def _extract_prompt_binding(self, sample: str) -> Optional[Tuple[str, str]]:
         match = re.search(r"(?is)^\s*(?:user|benutzer)\s*:\s*(.*?)\n\s*(?:assistant|model|bot)\s*:\s*(.*)$", sample.strip())
         if not match:
@@ -565,7 +610,7 @@ class K3QNativeEngine:
             self._prompt_binding_literal_cache = literal_bindings
             self._prompt_binding_cache = {**bindings, **raw_bindings}
             self._prompt_binding_candidates = [
-                (key, completion, set(self._content_terms(key, min_len=2)))
+                (key, completion, set(self._content_terms(key, min_len=2)), prompts.get(key, key))
                 for key, completion in bindings.items()
             ]
             self._prompt_binding_cache_key = cache_key
@@ -592,7 +637,7 @@ class K3QNativeEngine:
         self,
         user_text: str,
         cache: Dict[str, str],
-        candidates: List[Tuple[str, str, set[str]]],
+        candidates: List[BindingCandidate],
         threshold: float,
     ) -> Optional[str]:
         raw_query_key = self._normalize_binding_prompt(user_text, strip_instruction=False)
@@ -639,8 +684,10 @@ class K3QNativeEngine:
         query_topic_terms = self._content_terms(query_topic, min_len=2) if query_topic else []
         best_completion: Optional[str] = None
         best_score = 0.0
-        for key, completion, terms in candidates:
+        for key, completion, terms, original_prompt in candidates:
             if not terms:
+                continue
+            if not self._numeric_binding_compatible(user_text, original_prompt):
                 continue
             if query_topic_terms:
                 candidate_topic = self._definition_topic(key)
@@ -724,7 +771,7 @@ class K3QNativeEngine:
                 raw_bindings[key] = selected
         self._memory_binding_cache = {**bindings, **raw_bindings}
         self._memory_binding_candidates = [
-            (key, completion, set(self._content_terms(key, min_len=2)))
+            (key, completion, set(self._content_terms(key, min_len=2)), prompts.get(key, key))
             for key, completion in bindings.items()
         ]
         self._memory_binding_cache_key = (stat_key[0], stat_key[1], len(self.memory.records))
@@ -733,7 +780,7 @@ class K3QNativeEngine:
         self._refresh_memory_binding_cache()
         if not self._memory_binding_cache and not self._memory_binding_candidates:
             return None
-        threshold = max(0.50, float(getattr(self.cfg, "native_release_binding_threshold", 0.62) or 0.62) - 0.08)
+        threshold = max(0.72, float(getattr(self.cfg, "native_release_binding_threshold", 0.62) or 0.62))
         return self._lookup_binding_candidates(user_text, self._memory_binding_cache, self._memory_binding_candidates, threshold)
 
     def _local_witness_lookup(self, user_text: str, memories: Optional[List[MemoryRecord]] = None) -> Tuple[Optional[str], str, str]:
@@ -781,8 +828,17 @@ class K3QNativeEngine:
                 ):
                     score += 1.0
             elif query_terms:
-                overlap = any(self._terms_related(query_term, answer_term) for query_term in query_terms for answer_term in answer_terms)
-                score += 0.7 if overlap else 0.0
+                related_terms = [
+                    query_term
+                    for query_term in query_terms
+                    if any(self._terms_related(query_term, answer_term) for answer_term in answer_terms)
+                ]
+                if not related_terms:
+                    continue
+                precision = len(related_terms) / max(1, len(query_terms))
+                if precision < 0.50:
+                    continue
+                score += 0.9 * precision
             score += self._binding_similarity(user_text, prompt)
             score += max(0.0, min(1.0, float(record.trust))) * 0.20
             score += max(0.0, min(1.0, float(record.importance))) * 0.10
@@ -952,6 +1008,8 @@ class K3QNativeEngine:
             flags.append("debug-risiko-wiederholung")
         if _looks_like_internal_diagnostic(answer):
             flags.append("diagnoseleck")
+        if len(stripped) >= 80 and stripped[-1] not in ".!?":
+            flags.append("satzfragment")
         if self._unsupported_address_drift(user_text, answer):
             flags.append("adressaten-drift")
         for flag in self._correction_content_flags(user_text, answer):
@@ -1288,6 +1346,60 @@ class K3QNativeEngine:
             safety_report.as_markdown(),
         )
 
+    def _math_skill_release(self, user_text: str, result: MathSkillResult, safety_report: SafetyReport) -> Tuple[str, str, str, str, str]:
+        answer = result.answer
+        flags = self._native_output_quality_flags(
+            answer,
+            answer,
+            user_text=user_text,
+            witness_text=answer,
+            enforce_topic=False,
+        )
+        graph, release_report = self._build_release_crystal(
+            user_text,
+            answer,
+            witness_answer=answer,
+            witness_label="MathSkill-Zeuge",
+            flags=flags,
+            candidate_label="MathSkill-Kandidat",
+        )
+        if self.cfg.output_filter_enabled:
+            output_safety = self.safety.inspect_output(answer)
+            if output_safety.findings:
+                safety_report.findings.extend(output_safety.findings)
+            if output_safety.blocked:
+                answer = self.safety.blocked_response(output_safety)
+        self.last_crystal = graph
+        self.last_report = release_report
+        self.last_arena_trace = None
+        self.last_genome = None
+        self.last_memory_court = None
+        self.last_tachyon_trace = None
+        self.last_safety = safety_report
+        self.last_release_decision = CrystalReleaseDecision(
+            answer,
+            result.answer,
+            "math-skill-crystal",
+            not flags,
+            flags,
+            [
+                "Guarded MathSkill wurde als lokaler Rechenzeuge in den CrystalRelease-Pfad gelegt.",
+                f"kind={result.kind}; confidence={result.confidence:.2f}",
+                *result.notes,
+            ],
+            release_report,
+            graph,
+        )
+        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "assistant", "content": answer})
+        return (
+            answer,
+            graph.summary(32),
+            release_report.as_markdown(),
+            "Tachyon/Arena uebersprungen: lokaler MathSkill-Zeuge wurde durch CrystalRelease freigegeben.",
+            safety_report.as_markdown(),
+        )
+
     def chat(self, user_text: str, max_new_bytes: Optional[int] = None, temperature: Optional[float] = None, force_bootstrap: bool = False, latency_mode: Optional[str] = None) -> Tuple[str, str, str, str, str]:
         pre_safety = self.safety.inspect_text(user_text, phase="input")
         self.last_release_decision = None
@@ -1308,12 +1420,16 @@ class K3QNativeEngine:
             if (
                 control_candidate is not None
                 and control_candidate.preemptive
-                and control_candidate.intent in {"arithmetic", "correction"}
+                and control_candidate.intent in _PREEMPTIVE_CHAT_CONTROL_INTENTS
             ):
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
             bound_answer = self._clean_prompt_binding(user_text)
             if bound_answer:
                 return self._binding_fast_release(user_text, bound_answer, pre_safety)
+            if self.math_skill is not None:
+                math_result = self.math_skill.solve(user_text)
+                if math_result is not None:
+                    return self._math_skill_release(user_text, math_result, pre_safety)
             if control_candidate is not None and control_candidate.preemptive:
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
             if control_candidate is not None and control_candidate.intent == "unknown_definition":

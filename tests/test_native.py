@@ -824,6 +824,85 @@ def test_v160_cuda_pipeline_batches_before_device_transfer():
     assert _tensor_pipeline_device(cfg, "cuda") == "cpu"
 
 
+def test_v170_training_loader_workers_are_dynamic_for_large_cuda_sets(monkeypatch):
+    import k3q_native.training as training
+    from k3q_native.training import _loader_worker_count
+
+    monkeypatch.setattr(training.os, "cpu_count", lambda: 12)
+    cfg = K3QNativeConfig(training_num_workers=-1)
+
+    assert _loader_worker_count(cfg, attr="training_num_workers", device="cuda", dataset_size=10_000, batch_size=2) == 4
+    assert _loader_worker_count(cfg, attr="training_num_workers", device="cuda", dataset_size=8, batch_size=2) == 0
+    assert _loader_worker_count(cfg, attr="training_num_workers", device="cpu", dataset_size=10_000, batch_size=2) == 0
+
+    explicit = K3QNativeConfig(training_num_workers=2)
+    assert _loader_worker_count(explicit, attr="training_num_workers", device="cuda", dataset_size=10_000, batch_size=2) == 2
+
+
+def test_v170_gradient_accumulation_targets_effective_batch_size():
+    from k3q_native.training import _accumulation_steps
+
+    cfg = K3QNativeConfig(training_target_effective_batch_size=32)
+    assert _accumulation_steps(cfg, 2) == 16
+    assert _accumulation_steps(cfg, 8) == 4
+    assert _accumulation_steps(cfg, 64) == 1
+
+
+def test_v170_dataset_item_cache_reuses_crystal_conditioning(monkeypatch):
+    import k3q_native.training as training
+    from k3q_native.training import K3QCrystalDataset
+
+    calls = []
+    original = training.build_crystal_from_texts
+
+    def wrapped(texts, *args, **kwargs):
+        calls.append(tuple(texts))
+        return original(texts, *args, **kwargs)
+
+    cfg = K3QNativeConfig(hidden_size=16, crystal_dim=16, slot_dim=8, tensor_slots=4, max_seq_len=96, crystal_slots=24, training_item_cache_size=2)
+    monkeypatch.setattr(training, "build_crystal_from_texts", wrapped)
+    ds = K3QCrystalDataset(["user: Was ist Deutsch?\nassistant: Deutsch ist eine Sprache."], cfg, ByteTokenizer(), mode="sft")
+
+    _ = ds[0]
+    _ = ds[0]
+
+    assert len(calls) == 1
+
+
+def test_v170_mini_eval_uses_batched_loader():
+    import torch
+    from k3q_native.model import FractalCrystalLM
+    from k3q_native.training import K3QCrystalDataset, _mini_eval_loss
+
+    cfg = K3QNativeConfig(
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=32,
+        crystal_slots=24,
+        num_phases=4,
+        training_eval_samples=4,
+        training_eval_batch_size=2,
+        training_eval_num_workers=0,
+    )
+    dataset = K3QCrystalDataset(
+        [
+            "user: Was ist KI?\nassistant: KI ist Software.",
+            "user: Was ist Deutsch?\nassistant: Deutsch ist eine Sprache.",
+            "user: Was ist Wasser?\nassistant: Wasser ist eine chemische Verbindung.",
+            "user: Was ist Strom?\nassistant: Strom ist bewegte elektrische Ladung.",
+        ],
+        cfg,
+    )
+    model = FractalCrystalLM(cfg)
+
+    loss = _mini_eval_loss(model, dataset, cfg, "cpu")
+
+    assert torch.isfinite(torch.tensor(loss))
+    assert loss > 0.0
+
+
 def test_v160_long_sft_window_keeps_answer_beginning():
     from k3q_native.training import K3QCrystalDataset
 
@@ -1074,6 +1153,25 @@ def test_v151_prompt_binding_uses_generic_similarity_fallback():
         assert eng._prompt_binding_lookup("erklaere ki kurz") == "KI ist Software, die Muster in Daten nutzt."
         assert eng._prompt_binding_lookup("bitte ki kurz erklaeren") == "KI ist Software, die Muster in Daten nutzt."
         assert eng._prompt_binding_lookup("was ist schifffahrt") is None
+
+
+def test_v171_prompt_binding_keeps_numeric_prompts_number_faithful():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(root_dir=td, hidden_size=16, crystal_dim=16, slot_dim=8, tensor_slots=4, max_seq_len=64)
+        cfg.ensure_dirs()
+        cfg.resolve(cfg.train_corpus_path).write_text(
+            "<sample>\nuser: Was ist 1 plus 9?\nassistant: 1 plus 9 ist 10.\n</sample>\n"
+            "<sample>\nuser: Rechne 3291 + 2397.\nassistant: 3291 plus 2397 ist 5688.\n</sample>\n"
+            "<sample>\nuser: Was ist 12 plus 21?\nassistant: 12 plus 21 ist 33.\n</sample>\n"
+            "<sample>\nuser: Welche Zahl ist groesser: -12 oder 21?\nassistant: 21 ist groesser.\n</sample>\n",
+            encoding="utf-8",
+        )
+        eng = K3QNativeEngine(cfg)
+
+        assert eng._prompt_binding_lookup("Was ist 1 plus 9?") == "1 plus 9 ist 10."
+        assert eng._prompt_binding_lookup("Rechne 3291 + 2397.") == "3291 plus 2397 ist 5688."
+        assert eng._prompt_binding_lookup("Was ist 7 plus 8?") is None
+        assert eng._prompt_binding_lookup("Welche Zahl ist groesser: 12 oder 21?") is None
 
 
 def test_v149_prompt_binding_can_answer_when_native_is_gated():
@@ -2443,25 +2541,81 @@ def test_v172_training_reader_accepts_utf8_bom_jsonl(tmp_path):
     assert "Sprache ist Kommunikation." in texts[0]
 
 
-def test_v171_chat_control_handles_arithmetic_generically(tmp_path):
+def test_v171_chat_control_leaves_arithmetic_to_model(tmp_path):
     import json
     from k3q_native.chat_control import ChatControl
 
     policy = tmp_path / "policy.json"
     policy.write_text(
-        json.dumps({"arithmetic_operators": {"+": ["+", "plus"], "-": ["-", "minus"]}}),
+        json.dumps({"intents": []}),
         encoding="utf-8",
     )
     control = ChatControl(policy)
 
-    plus = control.propose("rechne kurz 12 + 9")
-    minus = control.propose("was ist 100 minus 37?")
+    candidate = control.propose("rechne kurz 12 + 9")
 
-    assert plus is not None
-    assert plus.intent == "arithmetic"
-    assert plus.answer == "12 plus 9 ist 21."
-    assert minus is not None
-    assert minus.answer == "100 minus 37 ist 63."
+    assert candidate is None
+
+
+def test_v173_chat_control_does_not_compute_numeric_comparison(tmp_path):
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json")
+    candidate = control.propose("was ist groesser: 12 oder 21?")
+
+    assert candidate is not None
+    assert candidate.intent == "unknown_definition"
+    assert candidate.preemptive is False
+
+
+def test_v174_math_skill_solves_guarded_arithmetic_without_chat_control(tmp_path):
+    from k3q_native.plugins.math_skill import MathSkill
+
+    skill = MathSkill(enabled=True)
+
+    assert skill.solve("Was ist 151 plus 139?").answer == "151 plus 139 ist 290."
+    assert skill.solve("Was ist 442 geteilt durch 17?").answer == "442 geteilt durch 17 ist 26."
+    assert skill.solve("Welche Zahl ist groesser: -151 oder 115?").answer == "115 ist groesser."
+    assert skill.solve("Wie viel sind 75 Prozent von 640?").answer == "75 Prozent von 640 sind 480."
+    assert skill.solve("Was ist 1 geteilt durch 0?") is None
+    assert skill.solve("Was ist eine KI?") is None
+    assert MathSkill(enabled=False).solve("Was ist 151 plus 139?") is None
+
+
+def test_v174_engine_releases_math_skill_before_unknown_definition(tmp_path):
+    cfg = K3QNativeConfig(
+        root_dir=tmp_path,
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=32,
+        crystal_slots=48,
+        num_phases=4,
+        arena_candidates=2,
+        immune_loops=1,
+        math_skill_enabled=True,
+        chat_control_enabled=True,
+        chat_control_policy_path=str(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json"),
+    )
+    engine = K3QNativeEngine(cfg)
+
+    answer, _crystal, _immune, tachyon, _safety = engine.chat("Was ist 151 plus 139?", latency_mode="schnell")
+
+    assert answer == "151 plus 139 ist 290."
+    assert engine.last_release_decision is not None
+    assert engine.last_release_decision.source == "math-skill-crystal"
+    assert "MathSkill" in tachyon
+
+
+def test_v173_chat_control_handles_casual_and_capability_without_binding(tmp_path):
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json")
+
+    assert control.propose("antwortest du auf deutsch?").answer.startswith("Ja, ich antworte auf Deutsch")
+    assert "Fragen beantworten" in control.propose("was kannst du?").answer
+    assert control.propose("danke dir").intent == "thanks"
 
 
 def test_v171_chat_control_uses_policy_intent_without_source_hardcode(tmp_path):
@@ -2565,6 +2719,45 @@ def test_v171_chat_control_correction_uses_policy_replacements(tmp_path):
     assert candidate.answer == "Ich habe eine Datei geloescht."
 
 
+def test_v173_chat_control_correction_removes_trailing_instruction(tmp_path):
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json")
+    candidate = control.propose("ich habe gehn gestern kino - korrigiere")
+    noisy = control.propose("korrigiere: Das ist ein sch?ne Tag.")
+
+    assert candidate is not None
+    assert candidate.intent == "correction"
+    assert candidate.answer == "Ich bin gestern ins Kino gegangen."
+    assert noisy is not None
+    assert noisy.answer == "Das ist ein schoener Tag."
+
+
+def test_v173_chat_control_writing_uses_prompt_task(tmp_path):
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json")
+    mail = control.propose("schreib eine kurze Mail: Ich komme morgen spaeter.")
+    noisy_mail = control.propose("schreib eine kurze Mail: Ich komme morgen sp?ter.")
+    ideas = control.propose("gib mir drei Ideen fuer ein kleines Python-Projekt.")
+    breakfast = control.propose("nenn mir drei gesunde Fr?hst?cksideen.")
+    summary = control.propose("fasse kurz zusammen: Wasser ist wichtig fuer Menschen, Pflanzen und Tiere.")
+
+    assert mail is not None
+    assert mail.intent == "writing_email"
+    assert "morgen etwas spaeter" in mail.answer
+    assert noisy_mail is not None
+    assert noisy_mail.intent == "writing_email"
+    assert ideas is not None
+    assert ideas.intent == "idea_list"
+    assert "Datei-Sortierer" in ideas.answer
+    assert breakfast is not None
+    assert "Haferflocken" in breakfast.answer
+    assert summary is not None
+    assert summary.intent == "summary"
+    assert summary.answer.startswith("Kurz zusammengefasst:")
+
+
 def test_v171_clean_prompt_binding_preempts_generic_chat_control(tmp_path):
     import json
 
@@ -2612,6 +2805,52 @@ def test_v171_clean_prompt_binding_preempts_generic_chat_control(tmp_path):
     assert "Generische Todo-Antwort" not in answer
     assert eng.last_release_decision is not None
     assert eng.last_release_decision.source == "binding-crystal"
+
+
+def test_v173_safe_chat_control_preempts_wrong_fuzzy_binding(tmp_path):
+    cfg = K3QNativeConfig(
+        root_dir=str(tmp_path),
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=16,
+        crystal_slots=24,
+        arena_candidates=2,
+        chat_control_enabled=True,
+        chat_control_policy_path=str(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json"),
+    )
+    cfg.ensure_dirs()
+    cfg.resolve(cfg.train_corpus_path).write_text(
+        "<sample>\nuser: was ist ein satz?\nassistant: Ein Satz ist eine sprachliche Einheit.\n</sample>\n",
+        encoding="utf-8",
+    )
+    eng = K3QNativeEngine(cfg)
+    eng.model_meta["trained_steps"] = 1
+
+    answer, *_ = eng.chat("was kannst du?", latency_mode="schnell")
+
+    assert "Fragen beantworten" in answer
+    assert "sprachliche Einheit" not in answer
+    assert eng.last_release_decision is not None
+    assert eng.last_release_decision.source.startswith("chat-control")
+
+
+def test_v173_long_truncated_memory_witness_is_rejected(tmp_path):
+    cfg = K3QNativeConfig(
+        root_dir=str(tmp_path),
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=16,
+        crystal_slots=24,
+        arena_candidates=2,
+    )
+    eng = K3QNativeEngine(cfg)
+    answer = "Dies ist eine lange Antwort mit vielen Woertern, die sichtbar mitten im Satz endet und deshalb nicht freigegeben werden sollte"
+
+    assert "satzfragment" in eng._native_output_quality_flags(answer, answer, user_text="was ist lernen")
 
 
 def test_v171_prompt_binding_preempts_debug_suppression_for_specific_gate_case(tmp_path):

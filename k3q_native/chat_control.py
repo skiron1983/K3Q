@@ -33,12 +33,6 @@ def _compact(text: object) -> str:
     return " ".join(str(text or "").split())
 
 
-def _format_number(value: float) -> str:
-    if abs(value - round(value)) < 1.0e-9:
-        return str(int(round(value)))
-    return f"{value:.6g}".replace(".", ",")
-
-
 class ChatControl:
     """Data-driven control plane for generic chat intents.
 
@@ -69,12 +63,15 @@ class ChatControl:
         text = _compact(user_text)
         if not text:
             return None
-        arithmetic = self._arithmetic_candidate(text)
-        if arithmetic:
-            return arithmetic
+        casual = self._casual_candidate(text)
+        if casual:
+            return casual
         correction = self._correction_candidate(text)
         if correction:
             return correction
+        writing = self._writing_candidate(text)
+        if writing:
+            return writing
         intent = self._intent_candidate(text)
         if intent:
             return intent
@@ -84,6 +81,12 @@ class ChatControl:
         unknown = self._unknown_definition_candidate(text)
         if unknown:
             return unknown
+        return None
+
+    def _casual_candidate(self, text: str) -> Optional[ChatControlCandidate]:
+        candidate = self._intent_candidate(text, note="policy-casual-control")
+        if candidate and candidate.intent in {"greeting", "thanks", "goodbye", "casual_status", "capability", "language_reply"}:
+            return candidate
         return None
 
     def _matches_any(self, text: str, patterns: list[object]) -> bool:
@@ -100,7 +103,7 @@ class ChatControl:
                     return True
         return False
 
-    def _intent_candidate(self, text: str) -> Optional[ChatControlCandidate]:
+    def _intent_candidate(self, text: str, *, note: str = "policy-intent") -> Optional[ChatControlCandidate]:
         intents = self.policy.get("intents")
         if not isinstance(intents, list):
             return None
@@ -118,7 +121,7 @@ class ChatControl:
                 answer=answer,
                 confidence=float(item.get("confidence", 0.80) or 0.80),
                 preemptive=bool(item.get("preemptive", True)),
-                notes=("policy-intent",),
+                notes=(note,),
             )
         return None
 
@@ -174,54 +177,6 @@ class ChatControl:
             notes=("policy-unknown-definition",),
         )
 
-    def _arithmetic_candidate(self, text: str) -> Optional[ChatControlCandidate]:
-        folded = _fold(text)
-        number = r"([-+]?\d+(?:[\\.,]\d+)?)"
-        op_words = self.policy.get("arithmetic_operators")
-        operators = {
-            "+": ["+", "plus"],
-            "-": ["-", "minus", "weniger"],
-            "*": ["*", "x", "mal"],
-            "/": ["/", "geteilt durch", "durch"],
-        }
-        if isinstance(op_words, dict):
-            for symbol, aliases in op_words.items():
-                if symbol in operators and isinstance(aliases, list):
-                    operators[symbol] = [str(alias) for alias in aliases if str(alias)]
-        op_pattern = "|".join(re.escape(alias) for aliases in operators.values() for alias in aliases)
-        match = re.search(number + r"\s*(" + op_pattern + r")\s*" + number, folded)
-        if not match:
-            return None
-        left_raw, op_raw, right_raw = match.group(1), match.group(2), match.group(3)
-        try:
-            left = float(left_raw.replace(",", "."))
-            right = float(right_raw.replace(",", "."))
-        except ValueError:
-            return None
-        op_symbol = None
-        for symbol, aliases in operators.items():
-            if op_raw in aliases:
-                op_symbol = symbol
-                break
-        if op_symbol == "+":
-            result = left + right
-            word = "plus"
-        elif op_symbol == "-":
-            result = left - right
-            word = "minus"
-        elif op_symbol == "*":
-            result = left * right
-            word = "mal"
-        elif op_symbol == "/":
-            if abs(right) < 1.0e-12:
-                return ChatControlCandidate("arithmetic", "Durch null kann ich nicht teilen.", confidence=0.98)
-            result = left / right
-            word = "geteilt durch"
-        else:
-            return None
-        answer = f"{_format_number(left)} {word} {_format_number(right)} ist {_format_number(result)}."
-        return ChatControlCandidate("arithmetic", answer, confidence=0.99, notes=("deterministic-arithmetic",))
-
     def _correction_candidate(self, text: str) -> Optional[ChatControlCandidate]:
         cfg = self.policy.get("correction")
         if not isinstance(cfg, dict) or not bool(cfg.get("enabled", True)):
@@ -233,6 +188,7 @@ class ChatControl:
         if not payload:
             return None
         corrected = self._apply_replacements(payload, cfg.get("replacements"))
+        corrected = self._apply_regex_replacements(corrected, cfg.get("regex_replacements"))
         corrected = self._normalize_sentence(corrected)
         if not corrected or _fold(corrected) == _fold(payload):
             return None
@@ -247,6 +203,8 @@ class ChatControl:
         value = _compact(text)
         if ":" in value:
             value = value.rsplit(":", 1)[1].strip()
+        value = re.sub(r"(?iu)\s*-\s*korrigier\w*\s*$", "", value).strip()
+        value = re.sub(r"(?iu)^\s*(?:bitte\s+)?(?:korrigier\w*|verbesser\w*)\s+", "", value).strip()
         return value
 
     def _apply_replacements(self, text: str, replacements: object) -> str:
@@ -259,6 +217,50 @@ class ChatControl:
                     continue
                 result = re.sub(rf"\b{re.escape(wrong_s)}\b", right_s, result, flags=re.IGNORECASE | re.UNICODE)
         return result
+
+    def _apply_regex_replacements(self, text: str, replacements: object) -> str:
+        result = text
+        if not isinstance(replacements, list):
+            return result
+        for item in replacements:
+            if not isinstance(item, dict):
+                continue
+            pattern = str(item.get("pattern") or "")
+            replacement = str(item.get("replacement") or "")
+            if not pattern:
+                continue
+            result = re.sub(pattern, replacement, result, flags=re.IGNORECASE | re.UNICODE)
+        return result
+
+    def _writing_candidate(self, text: str) -> Optional[ChatControlCandidate]:
+        writing = self.policy.get("writing")
+        if not isinstance(writing, dict) or not bool(writing.get("enabled", True)):
+            return None
+        rules = writing.get("rules")
+        if not isinstance(rules, list):
+            return None
+        payload = text.split(":", 1)[1].strip() if ":" in text else ""
+        for item in rules:
+            if not isinstance(item, dict):
+                continue
+            patterns = item.get("patterns")
+            if not isinstance(patterns, list) or not all(self._matches_any(text, [pattern]) for pattern in patterns):
+                continue
+            if bool(item.get("requires_payload", False)) and not payload:
+                continue
+            answer = _compact(item.get("answer"))
+            template = _compact(item.get("template"))
+            if template:
+                answer = template.format(payload=payload)
+            if not answer:
+                continue
+            return ChatControlCandidate(
+                str(item.get("intent") or "writing"),
+                answer,
+                confidence=float(item.get("confidence", 0.82) or 0.82),
+                notes=("policy-writing-control",),
+            )
+        return None
 
     def _normalize_sentence(self, text: str) -> str:
         value = _compact(text)
