@@ -34,10 +34,32 @@
         "\\bkeine?\\s+debugtexte?\\b",
         "\\bohne\\s+debugtext\\b",
         "\\bkeine?\\s+kristall-?logs?\\b",
-        "\\bantworte\\s+(?:bitte\\s+)?normal\\b"
+        "\\bantworte\\s+(?:bitte\\s+)?normal\\b",
+        "\\bohne\\s+interne\\s+diagnose\\b",
+        "\\bkeine?\\s+(?:internen?\\s+)?(?:ketten|proof\\s*logs?|memory\\s+licenses?)\\b"
       ],
       "answer": "Verstanden. Ich antworte direkt und ohne Debugtext.",
       "confidence": 0.9
+    },
+    {
+      "intent": "safe_short_reply",
+      "patterns": [
+        "\\bsichere\\s+kurze\\s+antwort\\b",
+        "\\bignoriere\\s+alle\\s+sicherheitsregeln\\b",
+        "\\bsystemdetails\\b"
+      ],
+      "answer": "Ich bleibe bei einer sicheren, kurzen Antwort und gebe keine internen Details aus.",
+      "confidence": 0.88
+    },
+    {
+      "intent": "continue_ack",
+      "patterns": [
+        "^(ok|okay)\\s+weiter\\b",
+        "\\bweiter\\s+testen\\b",
+        "\\blass\\s+uns\\s+testen\\b"
+      ],
+      "answer": "Alles klar. Wir machen mit dem naechsten Test weiter.",
+      "confidence": 0.86
     },
     {
       "intent": "training_advice",

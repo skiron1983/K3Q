@@ -1053,7 +1053,30 @@ class K3QNativeEngine:
         words = re.findall(r"[^\W\d_]{2,}", low_answer, flags=re.UNICODE)
         if 3 <= len(words) <= 8:
             has_predicate = any(
-                w in {"bin", "bist", "ist", "sind", "war", "waren", "wird", "werden", "hat", "haben", "kann", "koennen", "können", "moechte", "möchte", "moechten", "möchten"}
+                w
+                in {
+                    "bin",
+                    "bist",
+                    "ist",
+                    "sind",
+                    "war",
+                    "waren",
+                    "wird",
+                    "werden",
+                    "hat",
+                    "haben",
+                    "kann",
+                    "koennen",
+                    "können",
+                    "moechte",
+                    "möchte",
+                    "moechten",
+                    "möchten",
+                    "brauche",
+                    "brauchst",
+                    "braucht",
+                    "brauchen",
+                }
                 or (len(w) >= 4 and w.endswith(("t", "en")))
                 for w in words[1:]
             )

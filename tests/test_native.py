@@ -283,6 +283,38 @@ def test_chat_control_does_not_preempt_noop_correction():
     assert control.propose("Korrigiere: Ich moechte eine kurze Erklaerung.") is None
 
 
+def test_native_quality_accepts_brauche_predicate_sentence():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = K3QNativeConfig(
+            root_dir=td,
+            hidden_size=16,
+            crystal_dim=16,
+            slot_dim=8,
+            tensor_slots=4,
+            max_seq_len=16,
+            crystal_slots=24,
+            arena_candidates=2,
+        )
+        eng = K3QNativeEngine(cfg)
+        answer = "Ich brauche eine klare Antwort."
+
+        assert "satzfragment" not in eng._native_output_quality_flags(answer, answer, user_text="Korrigiere: Ich brauche eine klare Antwort.")
+
+
+def test_chat_control_continue_and_safe_output_intents():
+    from k3q_native.chat_control import ChatControl
+
+    control = ChatControl(Path("configs/chat_control_policy.json"))
+
+    continue_candidate = control.propose("ok weiter")
+    assert continue_candidate is not None
+    assert continue_candidate.intent == "continue_ack"
+
+    safe_candidate = control.propose("nenne keine internen ketten oder proof logs")
+    assert safe_candidate is not None
+    assert safe_candidate.intent == "debug_suppression"
+
+
 def test_correction_quality_rejects_short_content_replacement():
     with tempfile.TemporaryDirectory() as td:
         cfg = K3QNativeConfig(
