@@ -507,6 +507,8 @@ def _is_priority_regression_case(case: SmokeCase) -> bool:
         "debugtext",
         "math binding",
         "math_binding",
+        "math reasoning",
+        "math_reasoning",
     }
     return any(marker in group for marker in markers)
 

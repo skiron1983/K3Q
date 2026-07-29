@@ -9,7 +9,7 @@ from .latency import LatencyMeter, LatencyProfile
 from .proof_cache import ProofCache
 from .reflex import ReflexStore
 from .time_market import CognitiveTimeMarket
-from .verifier import CognitiveImmuneSystem, AntiphaseReport
+from .verifier import AntiphaseReport, CognitiveImmuneSystem
 
 
 @dataclass
@@ -66,7 +66,6 @@ class TachyonReflexEngine:
         trace.notes.extend(proof_notes[:5])
         meter.mark("reflex/proof")
 
-        # Event-driven local reasoning.
         rounds = max(1, profile.delta_rounds)
         report = self.immune.inspect(g)
         for r in range(rounds):
@@ -77,12 +76,16 @@ class TachyonReflexEngine:
             if not bids:
                 trace.notes.append("Keine heißen Spannungen: Kristall stabil genug.")
                 break
+            if r == 0:
+                for bid in bids[:3]:
+                    node = g.nodes[bid.index]
+                    trace.notes.append(f"HotNode {bid.index}: source={node.source}, role={node.role}, score={bid.score:.3f}, {bid.reason}")
             target_indices = [b.index for b in bids[: max(3, profile.max_deltas // 6)]]
             deltas = self.delta_engine.propose(g, target_indices, max_deltas=profile.max_deltas)
             applied = self.delta_engine.apply(g, deltas, max_apply=max(2, profile.max_deltas // 10))
             trace.deltas_applied += applied
             if applied:
-                trace.notes.append(f"Runde {r+1}: {applied} lokale Crystal-Deltas auf {len(target_indices)} Hot-Nodes angewandt.")
+                trace.notes.append(f"Runde {r + 1}: {applied} lokale Crystal-Deltas auf {len(target_indices)} Hot-Nodes angewandt.")
             report = self.immune.inspect(g)
             if report.verdict == "PASS" and r >= 1:
                 trace.notes.append("Immunsystem PASS: weitere Tiefe nicht wertvoll genug.")

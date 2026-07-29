@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, List, Optional, Dict, Any
 import csv
@@ -105,18 +106,18 @@ def _byte_pos(text: str, char_pos: int) -> int:
     return len(text[:char_pos].encode("utf-8", errors="replace"))
 
 
-def _assistant_target_mask(text: str) -> List[bool]:
-    """Return per-target-byte mask for SFT.
+def _assistant_target_mask_uncached(text: str) -> bytes:
+    """Return per-target-byte SFT mask as compact bytes.
 
     Target index 0 corresponds to the first text byte, and the last index
     corresponds to EOS. Only assistant content is optimized when chat roles are
     present; prompts and role labels remain conditioning context.
     """
     encoded_len = len(text.encode("utf-8", errors="replace"))
-    mask = [False] * (encoded_len + 1)
+    mask = bytearray(encoded_len + 1)
     markers = list(_ROLE_LINE_RE.finditer(text))
     if not markers:
-        return [True] * (encoded_len + 1)
+        return bytes([1]) * (encoded_len + 1)
 
     has_assistant_span = False
     for i, marker in enumerate(markers):
@@ -130,11 +131,32 @@ def _assistant_target_mask(text: str) -> List[bool]:
         start = _byte_pos(text, start_char)
         end = _byte_pos(text, end_char)
         for j in range(start, min(end, encoded_len)):
-            mask[j] = True
+            mask[j] = 1
         if end >= encoded_len:
-            mask[encoded_len] = True
+            mask[encoded_len] = 1
         has_assistant_span = True
-    return mask if has_assistant_span else [True] * (encoded_len + 1)
+    return bytes(mask) if has_assistant_span else bytes([1]) * (encoded_len + 1)
+
+
+@lru_cache(maxsize=1024)
+def compute_mask(text: str) -> bytes:
+    """Compute and cache assistant target masks for repeated SFT samples.
+
+    Args:
+        text: Wrapped training sample.
+
+    Returns:
+        A byte mask with 1 for optimized assistant bytes and 0 otherwise.
+    """
+    return _assistant_target_mask_uncached(text)
+
+
+def _assistant_target_mask(text: str) -> List[bool]:
+    if len(text) > 10_000:
+        mask = _assistant_target_mask_uncached(text)
+    else:
+        mask = compute_mask(text)
+    return [bool(value) for value in mask]
 
 
 def _assistant_target_weights(text: str, prefix_bytes: int = 96, prefix_weight: float = 3.0) -> List[float]:
@@ -1070,9 +1092,15 @@ class K3QCrystalDataset(Dataset):
         elif self.mode == "repair":
             graph.add_node("Repair-Training: Zerlege unsichere Behauptungen in prüfbare Teilknoten.", "formal", 0.72, 0.74, "train", trust=0.78)
             graph.relax(cycles=1)
-        ct = graph.tensor(self.cfg.crystal_dim, self.cfg.slot_dim, self.cfg.tensor_slots)
+        ct = graph.tensor(
+            self.cfg.crystal_dim,
+            self.cfg.slot_dim,
+            self.cfg.tensor_slots,
+            text_bytes=int(getattr(self.cfg, "crystal_text_bytes", 96) or 96),
+        )
         device = self.tensor_device
         gv, slots, mask, meta = ct.as_torch(device)
+        node_ids, node_text_mask = ct.node_text_as_torch(device)
         item = {
             "input_ids": torch.tensor(x, dtype=torch.long, device=device),
             "targets": torch.tensor(y, dtype=torch.long, device=device),
@@ -1082,6 +1110,8 @@ class K3QCrystalDataset(Dataset):
             "slots": slots.squeeze(0).float(),
             "mask": mask.squeeze(0).float(),
             "meta": meta.squeeze(0).float(),
+            "node_ids": node_ids.squeeze(0).long(),
+            "node_text_mask": node_text_mask.squeeze(0).float(),
         }
         if self._cache_size > 0:
             self._cache[cache_key] = item
@@ -1139,6 +1169,9 @@ def _write_status(cfg: K3QNativeConfig, **data: Any) -> None:
     path = _status_path(cfg)
     path.parent.mkdir(parents=True, exist_ok=True)
     old = read_training_status(cfg)
+    if data.get("state") in {"running", "prepare", "training"} and data.get("trained_steps", None) in {0, None}:
+        for key in ["loss", "eval_loss", "steps_per_second", "samples_per_second", "eta_seconds"]:
+            old.pop(key, None)
     old.update(data)
     old["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     atomic_write_text(path, json.dumps(old, indent=2, ensure_ascii=False))
@@ -1167,11 +1200,17 @@ def _auto_loader_workers() -> int:
     return min(4, max(1, (os.cpu_count() or 1) // 2))
 
 
+def _windows_loader_worker_safe_default() -> bool:
+    return os.name == "nt"
+
+
 def _loader_worker_count(cfg: K3QNativeConfig, *, attr: str, device: str, dataset_size: int, batch_size: int) -> int:
     configured = int(getattr(cfg, attr, -1) or 0)
     if configured >= 0:
         return configured
     if device != "cuda":
+        return 0
+    if _windows_loader_worker_safe_default():
         return 0
     if dataset_size < max(64, batch_size * 8):
         return 0
@@ -1184,8 +1223,8 @@ def _loader_kwargs(*, num_workers: int, pin_memory: bool) -> Dict[str, Any]:
         "pin_memory": bool(pin_memory),
     }
     if kwargs["num_workers"] > 0:
-        kwargs["persistent_workers"] = True
-        kwargs["prefetch_factor"] = 2
+        kwargs["persistent_workers"] = not _windows_loader_worker_safe_default()
+        kwargs["prefetch_factor"] = 1 if _windows_loader_worker_safe_default() else 2
     return kwargs
 
 
@@ -1269,6 +1308,8 @@ def _mini_eval_loss(model: FractalCrystalLM, dataset: K3QCrystalDataset, cfg: K3
                     batch["slots"],
                     batch["mask"],
                     batch["meta"],
+                    node_ids=batch.get("node_ids"),
+                    node_text_mask=batch.get("node_text_mask"),
                     targets=batch["targets"],
                     target_weights=batch.get("target_weights"),
                     prompt_mask=batch.get("prompt_mask"),
@@ -1370,6 +1411,7 @@ def train_native(
     optimizer_steps = int(meta.get("optimizer_steps", 0) or 0) if resume else 0
     trained = start_steps
     last_loss = 0.0
+    last_loss_tensor: Optional[torch.Tensor] = None
     started = time.perf_counter()
     _write_status(cfg, state="running", mode=mode, message="Training läuft", trained_steps=trained, total_goal=start_steps + steps_goal)
 
@@ -1393,6 +1435,12 @@ def train_native(
         optimizer_steps += 1
         pending_micro_steps = 0
 
+    def current_loss_value() -> float:
+        nonlocal last_loss
+        if last_loss_tensor is not None:
+            last_loss = float(last_loss_tensor.detach().float().cpu())
+        return last_loss
+
     for ep in range(num_epochs):
         for batch in loader:
             if trained - start_steps >= steps_goal:
@@ -1400,7 +1448,16 @@ def train_native(
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             with torch.amp.autocast(device_type="cuda", enabled=amp_enabled):
                 out = model(
-                    batch["input_ids"], batch["global_vec"], batch["slots"], batch["mask"], batch["meta"], targets=batch["targets"], target_weights=batch.get("target_weights"), prompt_mask=batch.get("prompt_mask")
+                    batch["input_ids"],
+                    batch["global_vec"],
+                    batch["slots"],
+                    batch["mask"],
+                    batch["meta"],
+                    node_ids=batch.get("node_ids"),
+                    node_text_mask=batch.get("node_text_mask"),
+                    targets=batch["targets"],
+                    target_weights=batch.get("target_weights"),
+                    prompt_mask=batch.get("prompt_mask"),
                 )
                 loss = out["loss"]
                 # Antiphase surrogate: discourage overconfident spikes when mode asks for falsification.
@@ -1418,12 +1475,13 @@ def train_native(
                 loss.backward()
             pending_micro_steps += 1
             trained += 1
-            last_loss = float(raw_loss.detach().cpu())
+            last_loss_tensor = raw_loss.detach()
             finished_goal = trained - start_steps >= steps_goal
             should_save = trained % max(1, int(cfg.save_every_steps)) == 0 and not finished_goal
             if pending_micro_steps >= accumulation_steps or finished_goal or should_save:
                 apply_optimizer_step()
             if should_save:
+                loss_value = current_loss_value()
                 completed_steps = trained - start_steps
                 step_elapsed = max(1e-9, time.perf_counter() - started)
                 steps_per_second = completed_steps / step_elapsed
@@ -1432,7 +1490,7 @@ def train_native(
                 meta.update({
                     "trained_steps": trained,
                     "mode": mode,
-                    "last_loss": last_loss,
+                    "last_loss": loss_value,
                     "samples": len(dataset),
                     "learning_rate": lr,
                     "batch_size": bs,
@@ -1448,14 +1506,14 @@ def train_native(
                     "samples_per_second": samples_per_second,
                 })
                 save_checkpoint(cfg.resolve(cfg.active_checkpoint), model, cfg, meta=meta, optimizer_state=optimizer.state_dict())
-                _append_log(cfg, step=trained, loss=last_loss, mode=mode, epoch=ep)
+                _append_log(cfg, step=trained, loss=loss_value, mode=mode, epoch=ep)
                 _write_status(
                     cfg,
                     state="running",
                     mode=mode,
                     message="Checkpoint gespeichert",
                     trained_steps=trained,
-                    loss=last_loss,
+                    loss=loss_value,
                     steps_per_second=steps_per_second,
                     samples_per_second=samples_per_second,
                     eta_seconds=remaining_seconds,
@@ -1464,9 +1522,13 @@ def train_native(
             break
     apply_optimizer_step()
 
+    train_elapsed = time.perf_counter() - started
+    completed_steps = max(0, trained - start_steps)
+    train_steps_per_second = completed_steps / max(train_elapsed, 1e-9)
+    train_samples_per_second = completed_steps * bs / max(train_elapsed, 1e-9)
+    last_loss = current_loss_value()
     eval_loss = _mini_eval_loss(model, eval_dataset, cfg, device)
     elapsed = time.perf_counter() - started
-    completed_steps = max(0, trained - start_steps)
     steps_per_second = completed_steps / max(elapsed, 1e-9)
     samples_per_second = completed_steps * bs / max(elapsed, 1e-9)
     meta.update({
@@ -1486,6 +1548,10 @@ def train_native(
         "device": device,
         "tensor_device": tensor_device,
         "mixed_precision": amp_enabled,
+        "train_elapsed_sec": train_elapsed,
+        "train_steps_per_second": train_steps_per_second,
+        "train_samples_per_second": train_samples_per_second,
+        "total_elapsed_sec": elapsed,
         "steps_per_second": steps_per_second,
         "samples_per_second": samples_per_second,
         "finished_at": time.time(),
@@ -1523,8 +1589,8 @@ def train_native(
         f"{readiness_note}"
         f"{checkpoint_warning}"
         f"Checkpoint: {cfg.resolve(cfg.active_checkpoint)}\n"
-        f"Dauer: {elapsed:.1f}s"
-        f"; Durchsatz: {steps_per_second:.2f} Steps/s, ca. {samples_per_second:.1f} Samples/s"
+        f"Training-Kern: {train_elapsed:.1f}s; Durchsatz: {train_steps_per_second:.2f} Steps/s, ca. {train_samples_per_second:.1f} Samples/s\n"
+        f"Gesamt inkl. Mini-Eval: {elapsed:.1f}s; Durchsatz: {steps_per_second:.2f} Steps/s, ca. {samples_per_second:.1f} Samples/s"
     )
     _write_status(cfg, state="done", mode=mode, message=message, trained_steps=trained, loss=last_loss, eval_loss=eval_loss)
     return TrainResult(message, cfg.resolve(cfg.active_checkpoint), trained, last_loss, score)

@@ -7,7 +7,8 @@ import time
 from typing import List, Tuple
 
 from .atomic_io import atomic_write_text
-from .crystal import CrystalGraph, split_terms, stable_hash
+from .crystal import CrystalGraph, split_terms
+from .crystal import stable_hash
 
 
 @dataclass
@@ -106,7 +107,8 @@ class ReflexStore:
             ops.append("dampen_frontier_claims")
         if any(t in low for t in ["memory", "gedächtnis", "drift"]):
             ops.append("prefer_current_context")
-        key = str(stable_hash("|".join(sorted(terms[:16])), 2**31 - 1))
+        key_text = " ".join(n.text for n in graph.nodes[:16])[:1024]
+        key = str(stable_hash(key_text, 2**31 - 1))
         now = time.time()
         for r in self.reflexes:
             if r.key == key:

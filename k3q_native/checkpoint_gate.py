@@ -3,12 +3,16 @@ from __future__ import annotations
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Dict, Optional
+import asyncio
+import hashlib
 import json
 import re
 import shutil
 import time
 
+from .atomic_io import atomic_write_bytes, atomic_write_path_async
 from .config import K3QNativeConfig
+from .log import logger
 
 
 @dataclass
@@ -19,6 +23,7 @@ class CheckpointSnapshot:
     created_at: str
     existed: bool
     size: int = 0
+    sha256: str = ""
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -71,6 +76,33 @@ def _safe_label(label: str) -> str:
     return value.strip("._")[:80] or "checkpoint"
 
 
+def _file_sha256(path: Path) -> str:
+    """Return a streaming SHA-256 digest for checkpoint integrity checks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Copy a file through the shared atomic writer."""
+    atomic_write_bytes(dst, src.read_bytes())
+
+
+async def _copy_file_atomic_async(src: Path, dst: Path) -> None:
+    """Copy a file without blocking the active asyncio event loop."""
+    data = await asyncio.to_thread(src.read_bytes)
+    await atomic_write_path_async(dst, data)
+
+
+def _log_background_checkpoint_result(task: asyncio.Task[None]) -> None:
+    try:
+        task.result()
+    except Exception:
+        logger.critical("archive_active_checkpoint: async checkpoint archive failed", exc_info=True)
+
+
 def checkpoint_archive_dir(cfg: K3QNativeConfig) -> Path:
     path = cfg.resolve("checkpoints/archive")
     path.mkdir(parents=True, exist_ok=True)
@@ -115,24 +147,43 @@ def archive_active_checkpoint(cfg: K3QNativeConfig, label: str = "pre_train") ->
         created_at=_now(),
         existed=src.exists(),
         size=int(src.stat().st_size) if src.exists() else 0,
+        sha256=_file_sha256(src) if src.exists() else "",
     )
     if src.exists():
-        shutil.copy2(src, dst)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _copy_file_atomic(src, dst)
+        else:
+            try:
+                task = loop.create_task(_copy_file_atomic_async(src, dst))
+                task.add_done_callback(_log_background_checkpoint_result)
+            except Exception:
+                logger.critical("archive_active_checkpoint: could not start async archive task", exc_info=True)
+                _copy_file_atomic(src, dst)
     with checkpoint_manifest_path(cfg).open("a", encoding="utf-8") as f:
         f.write(json.dumps(snapshot.as_dict(), ensure_ascii=False) + "\n")
     return snapshot
 
 
-def restore_checkpoint(cfg: K3QNativeConfig, snapshot: CheckpointSnapshot | str | Path) -> Dict[str, Any]:
+def restore_checkpoint(cfg: K3QNativeConfig, snapshot: CheckpointSnapshot | str | Path) -> Dict[str, Any] | None:
     src = Path(snapshot.path if isinstance(snapshot, CheckpointSnapshot) else snapshot).resolve()
     dst = cfg.resolve(cfg.active_checkpoint)
     archive_root = checkpoint_archive_dir(cfg).resolve()
     if not src.is_relative_to(archive_root):
         return {"restored": False, "reason": f"Snapshot liegt außerhalb des Checkpoint-Archivs: {src}", "target": str(dst)}
     if not src.exists():
-        return {"restored": False, "reason": f"Snapshot fehlt: {src}", "target": str(dst)}
+        return None
+    if isinstance(snapshot, CheckpointSnapshot) and snapshot.existed:
+        actual_size = int(src.stat().st_size)
+        if int(snapshot.size or 0) != actual_size:
+            raise ValueError(f"Checkpoint-Snapshot unvollstaendig: erwartet {snapshot.size} Bytes, gefunden {actual_size} Bytes")
+        if snapshot.sha256:
+            actual_sha = _file_sha256(src)
+            if actual_sha != snapshot.sha256:
+                raise ValueError(f"Checkpoint-Snapshot Hash-Mismatch: erwartet {snapshot.sha256}, gefunden {actual_sha}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    _copy_file_atomic(src, dst)
     return {"restored": True, "source": str(src), "target": str(dst), "restored_at": _now()}
 
 

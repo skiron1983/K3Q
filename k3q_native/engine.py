@@ -1153,7 +1153,12 @@ class K3QNativeEngine:
             return "", ""
         visible_prefix = self._visible_user_prefix(user_text)
         ids = self.tokenizer.encode(visible_prefix, add_bos=True, add_eos=False)
-        crystal_tensor = self._native_decoder_crystal(user_text).tensor(self.cfg.crystal_dim, self.cfg.slot_dim, self.cfg.tensor_slots)
+        crystal_tensor = self._native_decoder_crystal(user_text).tensor(
+            self.cfg.crystal_dim,
+            self.cfg.slot_dim,
+            self.cfg.tensor_slots,
+            text_bytes=int(getattr(self.cfg, "crystal_text_bytes", 96) or 96),
+        )
         decode_temperature = self.cfg.temperature if temperature is None else float(temperature)
         decode_temperature = max(0.01, min(decode_temperature, float(getattr(self.cfg, "max_decode_temperature", 0.85) or 0.85)))
         stop_sequences = [
@@ -1273,7 +1278,12 @@ class K3QNativeEngine:
             notes.append("Falsifier: " + ", ".join(flags[:5]))
         return CrystalReleaseDecision(answer, raw, "fallback", False, flags, notes, report, graph)
 
-    def _build_frontier_state(self, user_text: str, latency_mode: Optional[str] = None) -> Tuple[CrystalGraph, List[MemoryRecord], MemoryCourtReport, AntiphaseReport, ArenaTrace, CrystalGenome, SafetyReport, TachyonTrace]:
+    def _build_frontier_state(
+        self,
+        user_text: str,
+        latency_mode: Optional[str] = None,
+        math_witness: Optional[MathSkillResult] = None,
+    ) -> Tuple[CrystalGraph, List[MemoryRecord], MemoryCourtReport, AntiphaseReport, ArenaTrace, CrystalGenome, SafetyReport, TachyonTrace]:
         mode = latency_mode or self.cfg.latency_mode
         profile = LatencyProfile.from_mode(mode, base_budget_ms=self.cfg.latency_budget_ms)
         profile.delta_rounds = int(self.cfg.tachyon_delta_rounds if mode in {"auto", "ausgewogen"} else profile.delta_rounds)
@@ -1284,6 +1294,24 @@ class K3QNativeEngine:
         self.safety.inject_into_graph(graph, safety_report)
         capsules, court_report, memories = self.memory.licensed_search(user_text, top_k=profile.memory_top_k, return_records=True)
         self._attach_memories(graph, capsules)
+        if math_witness is not None:
+            graph.add_node(
+                f"MathSkill-Zeuge: {math_witness.answer}",
+                "daten",
+                confidence=0.76,
+                importance=0.68,
+                source="math_skill_witness",
+                trust=max(0.10, min(0.92, float(math_witness.confidence))),
+            )
+            graph.add_node(
+                "Skill-Court: Rechenzeuge nur als prüfbares Hilfssignal verwenden; neuronaler Kern und Release-Gate bleiben entscheidend.",
+                "prüfung",
+                confidence=0.76,
+                importance=0.64,
+                source="skill_court",
+                trust=0.82,
+            )
+            graph.relax(cycles=1)
 
         if self.cfg.tachyon_enabled:
             graph, tachyon_report, tachyon_trace = self.tachyon.run(graph, profile)
@@ -1291,6 +1319,8 @@ class K3QNativeEngine:
         else:
             tachyon_report = self.immune.inspect(graph)
             tachyon_trace = TachyonTrace(mode="disabled")
+        if math_witness is not None:
+            tachyon_trace.notes.append("MathSkill-Zeuge als Hilfssignal vor Tachyon/Arena in den CrystalGraph eingespeist.")
 
         arena = FrontierArena(
             self.immune,
@@ -1398,60 +1428,6 @@ class K3QNativeEngine:
             safety_report.as_markdown(),
         )
 
-    def _math_skill_release(self, user_text: str, result: MathSkillResult, safety_report: SafetyReport) -> Tuple[str, str, str, str, str]:
-        answer = result.answer
-        flags = self._native_output_quality_flags(
-            answer,
-            answer,
-            user_text=user_text,
-            witness_text=answer,
-            enforce_topic=False,
-        )
-        graph, release_report = self._build_release_crystal(
-            user_text,
-            answer,
-            witness_answer=answer,
-            witness_label="MathSkill-Zeuge",
-            flags=flags,
-            candidate_label="MathSkill-Kandidat",
-        )
-        if self.cfg.output_filter_enabled:
-            output_safety = self.safety.inspect_output(answer)
-            if output_safety.findings:
-                safety_report.findings.extend(output_safety.findings)
-            if output_safety.blocked:
-                answer = self.safety.blocked_response(output_safety)
-        self.last_crystal = graph
-        self.last_report = release_report
-        self.last_arena_trace = None
-        self.last_genome = None
-        self.last_memory_court = None
-        self.last_tachyon_trace = None
-        self.last_safety = safety_report
-        self.last_release_decision = CrystalReleaseDecision(
-            answer,
-            result.answer,
-            "math-skill-crystal",
-            not flags,
-            flags,
-            [
-                "Guarded MathSkill wurde als lokaler Rechenzeuge in den CrystalRelease-Pfad gelegt.",
-                f"kind={result.kind}; confidence={result.confidence:.2f}",
-                *result.notes,
-            ],
-            release_report,
-            graph,
-        )
-        self.messages.append({"role": "user", "content": user_text})
-        self.messages.append({"role": "assistant", "content": answer})
-        return (
-            answer,
-            graph.summary(32),
-            release_report.as_markdown(),
-            "Tachyon/Arena uebersprungen: lokaler MathSkill-Zeuge wurde durch CrystalRelease freigegeben.",
-            safety_report.as_markdown(),
-        )
-
     def chat(self, user_text: str, max_new_bytes: Optional[int] = None, temperature: Optional[float] = None, force_bootstrap: bool = False, latency_mode: Optional[str] = None) -> Tuple[str, str, str, str, str]:
         pre_safety = self.safety.inspect_text(user_text, phase="input")
         self.last_release_decision = None
@@ -1466,6 +1442,10 @@ class K3QNativeEngine:
             self.messages.append({"role": "assistant", "content": answer})
             return answer, graph.summary(32), pre_safety.as_markdown(), "Tachyon/Arena übersprungen: lokale Safety-Policy hat vor der Inferenz blockiert.", pre_safety.as_markdown()
 
+        math_result: Optional[MathSkillResult] = None
+        if self.math_skill is not None:
+            math_result = self.math_skill.solve(user_text)
+
         control_candidate: Optional[ChatControlCandidate] = None
         if bool(getattr(self.cfg, "chat_control_enabled", True)) and self.chat_control is not None and not force_bootstrap:
             control_candidate = self.chat_control.propose(user_text)
@@ -1475,19 +1455,18 @@ class K3QNativeEngine:
                 and control_candidate.intent in _PREEMPTIVE_CHAT_CONTROL_INTENTS
             ):
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
-            if self.math_skill is not None:
-                math_result = self.math_skill.solve(user_text)
-                if math_result is not None:
-                    return self._math_skill_release(user_text, math_result, pre_safety)
-            bound_answer = self._clean_prompt_binding(user_text)
-            if bound_answer:
-                return self._binding_fast_release(user_text, bound_answer, pre_safety)
+            if math_result is None:
+                bound_answer = self._clean_prompt_binding(user_text)
+                if bound_answer:
+                    return self._binding_fast_release(user_text, bound_answer, pre_safety)
             if control_candidate is not None and control_candidate.preemptive:
                 return self._chat_control_release(user_text, control_candidate, pre_safety)
-            if control_candidate is not None and control_candidate.intent == "unknown_definition":
-                return self._chat_control_release(user_text, control_candidate, pre_safety)
 
-        best_graph, memories, court_report, report, trace, genome, safety_report, tachyon_trace = self._build_frontier_state(user_text, latency_mode=latency_mode)
+        best_graph, memories, court_report, report, trace, genome, safety_report, tachyon_trace = self._build_frontier_state(
+            user_text,
+            latency_mode=latency_mode,
+            math_witness=math_result,
+        )
         self.last_crystal = best_graph
         self.last_report = report
         self.last_arena_trace = trace
@@ -1498,6 +1477,10 @@ class K3QNativeEngine:
 
         direct_answer = direct_simple_answer(user_text)
         bound_answer, witness_label, witness_source = self._local_witness_lookup(user_text, memories)
+        if math_result is not None:
+            bound_answer = math_result.answer
+            witness_label = "MathSkill-Zeuge"
+            witness_source = "math-skill"
         native_unready = self._native_unready_reason()
         release_enabled = bool(getattr(self.cfg, "native_release_decoder_enabled", True))
         if (
@@ -1548,7 +1531,11 @@ class K3QNativeEngine:
             if decision.released:
                 answer = decision.answer
             else:
-                if control_candidate is not None and not control_candidate.preemptive:
+                if (
+                    control_candidate is not None
+                    and not control_candidate.preemptive
+                    and control_candidate.intent != "unknown_definition"
+                ):
                     return self._chat_control_release(user_text, control_candidate, safety_report)
                 answer = bootstrap_answer(user_text, best_graph, memories, report=report, arena_notes=trace.notes, genome=genome, safety=safety_report)
         elif bound_answer and not force_bootstrap:
@@ -1595,7 +1582,12 @@ class K3QNativeEngine:
         else:
             visible_prefix = self._visible_user_prefix(user_text)
             ids = self.tokenizer.encode(visible_prefix, add_bos=True, add_eos=False)
-            crystal_tensor = self._native_decoder_crystal(user_text).tensor(self.cfg.crystal_dim, self.cfg.slot_dim, self.cfg.tensor_slots)
+            crystal_tensor = self._native_decoder_crystal(user_text).tensor(
+                self.cfg.crystal_dim,
+                self.cfg.slot_dim,
+                self.cfg.tensor_slots,
+                text_bytes=int(getattr(self.cfg, "crystal_text_bytes", 96) or 96),
+            )
             decode_temperature = self.cfg.temperature if temperature is None else float(temperature)
             decode_temperature = max(0.01, min(decode_temperature, float(getattr(self.cfg, "max_decode_temperature", 0.85) or 0.85)))
             stop_sequences = [

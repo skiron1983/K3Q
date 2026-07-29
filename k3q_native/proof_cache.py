@@ -7,7 +7,7 @@ import time
 from typing import Dict, List
 
 from .atomic_io import atomic_write_text
-from .crystal import CrystalGraph, split_terms, stable_hash
+from .crystal import CrystalGraph, stable_hash
 
 
 @dataclass
@@ -32,8 +32,7 @@ class ProofCache:
         self.load()
 
     def _key(self, text: str) -> str:
-        terms = sorted(set(split_terms(text)))[0:12]
-        raw = "|".join(terms) or text[:96]
+        raw = " ".join(str(text or "").split())[:512]
         return str(stable_hash(raw, 2**31 - 1))
 
     def load(self) -> None:

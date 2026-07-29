@@ -3,7 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List
 
-from .crystal import CrystalGraph, split_terms, ABSOLUTES
+from .crystal import ABSOLUTES, CrystalGraph, split_terms
+
+
+WITNESS_SOURCES = {"release_witness", "math_skill_witness", "memory_license"}
+COURT_SOURCES = {"release", "skill_court", "memory_court", "anti_memory", "safety"}
 
 
 @dataclass
@@ -24,6 +28,13 @@ class SpeculativeDeltaEngine:
                 continue
             n = graph.nodes[idx]
             terms = set(split_terms(n.text))
+            source = str(n.source or "").lower()
+            if source in WITNESS_SOURCES:
+                deltas.append(CrystalDelta(idx, "protect_witness", 0.68 + 0.12 * n.trust, "Zeugen-Signal stabilisieren"))
+                if n.trust < 0.72 or n.conflict > 0.10 or n.confidence < 0.68:
+                    deltas.append(CrystalDelta(idx, "verify_witness", 0.72 + 0.16 * (1.0 - n.trust) + 0.12 * n.conflict, "Zeuge gegen Kontext prüfen"))
+            if source in COURT_SOURCES:
+                deltas.append(CrystalDelta(idx, "protect_constraint", 0.68 + 0.10 * n.importance, "Court-Signal stabilisieren"))
             if n.confidence < 0.58:
                 deltas.append(CrystalDelta(idx, "add_proof_request", 0.64 + 0.2 * n.importance, "Proof-Contract für unsicheren Knoten"))
             if n.conflict > 0.18 or terms & ABSOLUTES:
@@ -52,6 +63,11 @@ class SpeculativeDeltaEngine:
             elif d.kind == "protect_constraint":
                 n.importance = min(1.0, n.importance + 0.06)
                 n.trust = min(1.0, n.trust + 0.03)
+            elif d.kind == "protect_witness":
+                n.importance = min(1.0, n.importance + 0.05)
+                n.trust = min(1.0, n.trust + 0.04)
+            elif d.kind == "verify_witness":
+                graph.add_node(f"Tachyon WitnessCheck: Zeuge '{n.short(72)}' gegen Kontext, Memory und Release-Gate prüfen.", "prüfung", 0.73, 0.70, "tachyon", trust=0.80)
             elif d.kind == "spawn_repair":
                 graph.add_node(f"Tachyon Repair: Risiko '{n.short(72)}' in konkrete Gegenmaßnahme übersetzen.", "prüfung", 0.70, 0.70, "tachyon", trust=0.76)
             elif d.kind == "lower_influence":

@@ -8,7 +8,7 @@ import time
 
 import numpy as np
 
-from .crystal import CrystalGraph, CrystalNode, split_terms, stable_hash, build_crystal_from_texts
+from .crystal import CrystalGraph, CrystalNode, stable_hash, build_crystal_from_texts
 
 GENE_KINDS = [
     "GOAL", "CONSTRAINT", "CONCEPT", "ASSUMPTION", "EVIDENCE", "RISK",
@@ -80,9 +80,8 @@ class CrystalGenome:
 
 
 def _node_to_gene(n: CrystalNode) -> CrystalGene:
-    terms = split_terms(n.text)
     kind = ROLE_TO_GENE.get(n.role, "CONCEPT")
-    code = stable_hash(kind + ":" + " ".join(terms[:12]) + ":" + n.text[:96], 2**31 - 1)
+    code = stable_hash(kind + ":" + n.text[:512], 2**31 - 1)
     falsifier = "Gegenbeispiel, widersprechender Constraint oder fehlender Beleg"
     repair = "abschwaechen, pruefen, in kleinere Behauptung zerlegen"
     if kind == "GOAL":
@@ -108,14 +107,19 @@ def _node_to_gene(n: CrystalNode) -> CrystalGene:
 
 
 def genome_vector(genes: Iterable[CrystalGene], dim: int = 192) -> np.ndarray:
-    v = np.zeros(dim, dtype=np.float32)
+    v = np.zeros(max(1, int(dim)), dtype=np.float32)
     for g in genes:
-        kidx = stable_hash("kind:" + g.kind, dim)
-        v[kidx] += g.weight * (0.6 + g.confidence)
-        for term in split_terms(g.phrase)[:16]:
-            idx = (stable_hash(term, dim) + stable_hash(g.kind, 23)) % dim
-            sign = 1.0 if stable_hash("+" + term, 2) else -1.0
-            v[idx] += sign * g.weight * (0.35 + g.trust) * (1.0 - 0.35 * g.conflict)
+        data = list(str(g.phrase or "").encode("utf-8", errors="replace"))[:512]
+        weight = g.weight * (0.35 + g.trust) * (1.0 - 0.35 * g.conflict)
+        for pos, value in enumerate(data):
+            v[value % len(v)] += float(weight)
+            v[(value + pos + 1) % len(v)] += float(0.25 * weight)
+        if dim >= 8:
+            kind_id = GENE_KINDS.index(g.kind) / max(1, len(GENE_KINDS) - 1) if g.kind in GENE_KINDS else 1.0
+            v[-1] += kind_id * g.weight
+            v[-2] += g.confidence
+            v[-3] += g.trust
+            v[-4] -= g.conflict
     norm = float(np.linalg.norm(v))
     if norm > 1e-8:
         v /= norm

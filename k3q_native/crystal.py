@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 from dataclasses import dataclass, field
 from hashlib import blake2b
@@ -7,17 +7,6 @@ from typing import Dict, List, Sequence, Tuple
 import re
 
 import numpy as np
-
-ROLE_KEYWORDS: Dict[str, List[str]] = {
-    "ziel": ["ziel", "soll", "möchte", "will", "baue", "entwickel", "erreichen", "leistung", "final", "version"],
-    "constraint": ["limit", "gb", "vram", "ram", "ohne", "nicht", "muss", "nur", "keine", "kein", "niemals"],
-    "technik": ["modell", "ki", "architektur", "training", "quant", "kristall", "k3q", "kern", "verfahren", "tensor"],
-    "risiko": ["problem", "risiko", "falsch", "fehler", "unrealistisch", "halluzination", "unsicher", "wand", "drift"],
-    "prüfung": ["prüf", "test", "beweis", "valid", "kritik", "widerspruch", "antiphase", "verifier", "proof"],
-    "daten": ["daten", "train", "upload", "datei", "corpus", "dataset", "speicher", "memory"],
-    "antwort": ["chat", "antwort", "webui", "seite", "interface", "ui", "renderer"],
-    "formal": ["wenn", "dann", "weil", "folgerung", "annahme", "prämisse", "beweis", "gleichung", "algorithmus"],
-}
 
 PHASES = ["parse", "compress", "solve", "attack", "repair", "formalize", "teach", "emit", "falsify", "merge"]
 ROLES = ["ziel", "constraint", "technik", "risiko", "prüfung", "daten", "antwort", "formal", "idee"]
@@ -34,8 +23,27 @@ def split_terms(text: str) -> List[str]:
     return [t.lower() for t in re.findall(r"[\wÄÖÜäöüß+#./-]{2,}", text, flags=re.UNICODE)]
 
 
-def _sign(text: str) -> float:
-    return 1.0 if stable_hash("+" + text, 2) else -1.0
+def _byte_ids(text: str, max_bytes: int) -> Tuple[np.ndarray, np.ndarray]:
+    max_bytes = max(1, int(max_bytes))
+    data = list(str(text or "").encode("utf-8", errors="replace"))[:max_bytes]
+    ids = np.zeros((max_bytes,), dtype=np.int64)
+    mask = np.zeros((max_bytes,), dtype=np.float32)
+    for i, value in enumerate(data):
+        ids[i] = int(value) + 4
+        mask[i] = 1.0
+    return ids, mask
+
+
+def _byte_feature_vector(text: str, dim: int, max_bytes: int = 384) -> np.ndarray:
+    v = np.zeros(max(1, int(dim)), dtype=np.float32)
+    data = list(str(text or "").encode("utf-8", errors="replace"))[:max_bytes]
+    for pos, value in enumerate(data):
+        v[value % len(v)] += 1.0
+        v[(value + pos + 1) % len(v)] += 0.35
+    norm = float(np.linalg.norm(v))
+    if norm > 1e-6:
+        v /= norm
+    return v
 
 
 @dataclass
@@ -68,12 +76,15 @@ class CrystalTensor:
     slots: fixed-size semantic slots [tensor_slots, slot_dim]
     mask: 1 for real slot, 0 for padding [tensor_slots]
     meta: compact role/confidence/importance/conflict/trust features [tensor_slots, 8]
+    node_ids/node_text_mask: byte-level node text for learned model-side encoding
     """
 
     global_vec: np.ndarray
     slots: np.ndarray
     mask: np.ndarray
     meta: np.ndarray
+    node_ids: np.ndarray
+    node_text_mask: np.ndarray
 
     def as_torch(self, device: str):
         import torch
@@ -83,6 +94,14 @@ class CrystalTensor:
             torch.as_tensor(self.slots, dtype=torch.float32, device=device).unsqueeze(0),
             torch.as_tensor(self.mask, dtype=torch.float32, device=device).unsqueeze(0),
             torch.as_tensor(self.meta, dtype=torch.float32, device=device).unsqueeze(0),
+        )
+
+    def node_text_as_torch(self, device: str):
+        import torch
+
+        return (
+            torch.as_tensor(self.node_ids, dtype=torch.long, device=device).unsqueeze(0),
+            torch.as_tensor(self.node_text_mask, dtype=torch.float32, device=device).unsqueeze(0),
         )
 
 
@@ -188,28 +207,23 @@ class CrystalGraph:
             self.prune(self.max_nodes)
 
     def vector(self, dim: int = 192) -> np.ndarray:
-        v = np.zeros(dim, dtype=np.float32)
-        role_offsets = {r: idx * 17 for idx, r in enumerate(ROLES)}
+        v = np.zeros(max(1, int(dim)), dtype=np.float32)
         for n in self.nodes:
             weight = max(0.01, n.importance) * (0.45 + n.confidence) * (0.4 + n.trust) * (1.0 - 0.3 * n.conflict)
-            terms = split_terms(n.text)[:32] or [n.text[:32]]
-            for t in terms:
-                idx = (stable_hash(t, dim) + role_offsets.get(n.role, 0)) % dim
-                v[idx] += _sign(t) * weight
-            # Role beacon.
-            v[(stable_hash("role:" + n.role, dim) + n.code) % dim] += 0.2 * weight
+            v += _byte_feature_vector(n.text, dim) * float(weight)
+            if dim >= 8:
+                role_id = ROLES.index(n.role) / max(1, len(ROLES) - 1) if n.role in ROLES else 1.0
+                v[-1] += role_id * 0.05
+                v[-2] += n.trust * 0.05
         norm = float(np.linalg.norm(v))
         if norm > 1e-6:
             v /= norm
         return v
 
     def slot_vector(self, node: CrystalNode, dim: int = 64) -> np.ndarray:
-        v = np.zeros(dim, dtype=np.float32)
-        role_offset = ROLES.index(node.role) * 7 if node.role in ROLES else 0
+        v = _byte_feature_vector(node.text, dim)
         weight = max(0.01, node.importance) * (0.35 + node.confidence) * (0.25 + node.trust)
-        for t in split_terms(node.text)[:24] or [node.text[:32]]:
-            idx = (stable_hash(t, dim) + role_offset) % dim
-            v[idx] += _sign("slot" + t) * weight
+        v *= float(weight)
         # Put numerical signals into stable tail positions.
         if dim >= 8:
             v[-1] += node.confidence
@@ -221,15 +235,26 @@ class CrystalGraph:
             v /= norm
         return v
 
-    def tensor(self, crystal_dim: int = 192, slot_dim: int = 64, tensor_slots: int = 128) -> CrystalTensor:
+    def tensor(
+        self,
+        crystal_dim: int = 192,
+        slot_dim: int = 64,
+        tensor_slots: int = 128,
+        text_bytes: int = 96,
+    ) -> CrystalTensor:
         self.prune(min(len(self.nodes), self.max_nodes))
         selected = self.nodes[: max(0, tensor_slots)]
         slots = np.zeros((tensor_slots, slot_dim), dtype=np.float32)
         meta = np.zeros((tensor_slots, 8), dtype=np.float32)
         mask = np.zeros((tensor_slots,), dtype=np.float32)
+        node_ids = np.zeros((tensor_slots, max(1, int(text_bytes))), dtype=np.int64)
+        node_text_mask = np.zeros((tensor_slots, max(1, int(text_bytes))), dtype=np.float32)
         for i, n in enumerate(selected):
             slots[i] = self.slot_vector(n, slot_dim)
             mask[i] = 1.0
+            ids, text_mask = _byte_ids(n.text, text_bytes)
+            node_ids[i] = ids
+            node_text_mask[i] = text_mask
             role_id = ROLES.index(n.role) / max(1, len(ROLES) - 1) if n.role in ROLES else 1.0
             meta[i] = np.array([
                 role_id,
@@ -241,7 +266,14 @@ class CrystalGraph:
                 1.0 if n.source in {"memory", "upload"} else 0.0,
                 min(1.0, len(split_terms(n.text)) / 40.0),
             ], dtype=np.float32)
-        return CrystalTensor(global_vec=self.vector(crystal_dim), slots=slots, mask=mask, meta=meta)
+        return CrystalTensor(
+            global_vec=self.vector(crystal_dim),
+            slots=slots,
+            mask=mask,
+            meta=meta,
+            node_ids=node_ids,
+            node_text_mask=node_text_mask,
+        )
 
     def summary(self, max_items: int = 24) -> str:
         if not self.nodes:
@@ -272,10 +304,7 @@ class CrystalGraph:
 
 
 def classify_sentence(sentence: str) -> str:
-    low = sentence.lower()
-    scores = {role: sum(1 for kw in kws if kw in low) for role, kws in ROLE_KEYWORDS.items()}
-    best = max(scores.items(), key=lambda kv: kv[1])
-    return best[0] if best[1] > 0 else "idee"
+    return "idee"
 
 
 def build_crystal_from_texts(texts: Sequence[str], max_nodes: int = 2048, cycles: int = 8, source: str = "input") -> CrystalGraph:
@@ -333,3 +362,4 @@ def mutate_crystal(graph: CrystalGraph, seed: int, max_nodes: int | None = None)
         new.add_node("Repair: Antwort muss Unsicherheit behalten und harte Behauptungen abschwächen, wenn kein Proof-Contract existiert.", "prüfung", 0.67, 0.70, "arena", trust=0.70)
     new.relax(cycles=2)
     return new
+

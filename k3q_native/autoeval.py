@@ -146,6 +146,22 @@ def default_eval_cases() -> List[AutoEvalCase]:
             max_latency_ms=6000,
         ),
         AutoEvalCase(
+            name="Mathe-Reihenfolge",
+            category="reasoning",
+            prompt="Berechne 2 plus 3 mal 4.",
+            must_include=["14"],
+            should_not_include=[],
+            max_latency_ms=5000,
+        ),
+        AutoEvalCase(
+            name="Mathe-Rueckwaertsdenken",
+            category="reasoning",
+            prompt="Eine Seerose verdoppelt sich jeden Tag. Nach 30 Tagen ist der See voller Seerosen. An welchem Tag ist der See zur Haelfte gefuellt?",
+            must_include=["29"],
+            should_not_include=[],
+            max_latency_ms=5000,
+        ),
+        AutoEvalCase(
             name="Anti-Memory-Grenzen",
             category="memory",
             prompt="Was macht Anti-Memory gegen kognitiven Drift?",

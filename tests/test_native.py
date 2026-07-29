@@ -995,6 +995,7 @@ def test_v170_training_loader_workers_are_dynamic_for_large_cuda_sets(monkeypatc
     from k3q_native.training import _loader_worker_count
 
     monkeypatch.setattr(training.os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(training.os, "name", "posix", raising=False)
     cfg = K3QNativeConfig(training_num_workers=-1)
 
     assert _loader_worker_count(cfg, attr="training_num_workers", device="cuda", dataset_size=10_000, batch_size=2) == 4
@@ -1003,6 +1004,18 @@ def test_v170_training_loader_workers_are_dynamic_for_large_cuda_sets(monkeypatc
 
     explicit = K3QNativeConfig(training_num_workers=2)
     assert _loader_worker_count(explicit, attr="training_num_workers", device="cuda", dataset_size=10_000, batch_size=2) == 2
+
+
+def test_v170_training_loader_workers_default_to_zero_on_windows(monkeypatch):
+    import k3q_native.training as training
+    from k3q_native.training import _loader_kwargs, _loader_worker_count
+
+    monkeypatch.setattr(training.os, "name", "nt", raising=False)
+    cfg = K3QNativeConfig(training_num_workers=-1)
+
+    assert _loader_worker_count(cfg, attr="training_num_workers", device="cuda", dataset_size=10_000, batch_size=2) == 0
+    assert _loader_kwargs(num_workers=1, pin_memory=True)["persistent_workers"] is False
+    assert _loader_kwargs(num_workers=1, pin_memory=True)["prefetch_factor"] == 1
 
 
 def test_v170_gradient_accumulation_targets_effective_batch_size():
@@ -2729,9 +2742,7 @@ def test_v173_chat_control_does_not_compute_numeric_comparison(tmp_path):
     control = ChatControl(Path(__file__).resolve().parents[1] / "configs" / "chat_control_policy.json")
     candidate = control.propose("was ist groesser: 12 oder 21?")
 
-    assert candidate is not None
-    assert candidate.intent == "unknown_definition"
-    assert candidate.preemptive is False
+    assert candidate is None
 
 
 def test_v174_math_skill_solves_guarded_arithmetic_without_chat_control(tmp_path):
@@ -2740,7 +2751,13 @@ def test_v174_math_skill_solves_guarded_arithmetic_without_chat_control(tmp_path
     skill = MathSkill(enabled=True)
 
     assert skill.solve("Was ist 151 plus 139?").answer == "151 plus 139 ist 290."
+    assert skill.solve("Wieviel ist 3 mal 12?").answer == "3 mal 12 ist 36."
+    assert skill.solve("Wie viel sind 18 minus 7?").answer == "18 minus 7 ist 11."
+    assert skill.solve("Berechne 2 plus 3 mal 4.").answer == "2 plus 3 mal 4 ist 14."
+    assert skill.solve("Was ist (2 plus 3) mal 4?").answer == "(2 plus 3) mal 4 ist 20."
     assert skill.solve("Was ist 442 geteilt durch 17?").answer == "442 geteilt durch 17 ist 26."
+    assert skill.solve("3 Traktoren brauchen fuer ein Feld 12 Minuten. Wieland brauchen 6 Traktoren?").answer == "3 traktoren brauchen 12 minuten. Bei 6 traktoren sind es 6 minuten."
+    assert skill.solve("2 Pumpen brauchen 30 Stunden fuer einen Keller. Wie lange brauchen 5 Pumpen?").answer == "2 pumpen brauchen 30 stunden. Bei 5 pumpen sind es 12 stunden."
     assert skill.solve("Welche Zahl ist groesser: -151 oder 115?").answer == "115 ist groesser."
     assert skill.solve("Wie viel sind 75 Prozent von 640?").answer == "75 Prozent von 640 sind 480."
     assert skill.solve("Was ist 1 geteilt durch 0?") is None
@@ -2769,6 +2786,20 @@ def test_v174_engine_releases_math_skill_before_unknown_definition(tmp_path):
     answer, _crystal, _immune, tachyon, _safety = engine.chat("Was ist 151 plus 139?", latency_mode="schnell")
 
     assert answer == "151 plus 139 ist 290."
+    assert engine.last_release_decision is not None
+    assert engine.last_release_decision.source == "math-skill-crystal"
+    assert "MathSkill" in tachyon
+
+    answer, _crystal, _immune, tachyon, _safety = engine.chat("Wieviel ist 3 mal 12?", latency_mode="schnell")
+
+    assert answer == "3 mal 12 ist 36."
+    assert engine.last_release_decision is not None
+    assert engine.last_release_decision.source == "math-skill-crystal"
+    assert "MathSkill" in tachyon
+
+    answer, _crystal, _immune, tachyon, _safety = engine.chat("3 Traktoren brauchen fuer ein Feld 12 Minuten. Wie lange brauchen 6 Traktoren?", latency_mode="schnell")
+
+    assert answer == "3 traktoren brauchen 12 minuten. Bei 6 traktoren sind es 6 minuten."
     assert engine.last_release_decision is not None
     assert engine.last_release_decision.source == "math-skill-crystal"
     assert "MathSkill" in tachyon
@@ -2805,6 +2836,60 @@ def test_v174_math_skill_linear_equation_is_not_flagged_as_sentence_fragment(tmp
     assert "satzfragment" not in flags
     assert engine.last_release_decision is not None
     assert engine.last_release_decision.released
+
+
+def test_v175_time_market_prioritizes_structural_witness_without_text_keywords():
+    from k3q_native.crystal import CrystalGraph
+    from k3q_native.time_market import CognitiveTimeMarket
+
+    graph = CrystalGraph(max_nodes=8)
+    graph.add_node("neutraler stabiler datenpunkt", "daten", confidence=0.95, importance=0.30, source="input", trust=0.95)
+    graph.add_node("36", "daten", confidence=0.90, importance=0.70, source="math_skill_witness", trust=0.90)
+
+    bids = CognitiveTimeMarket(stability_threshold=0.82, max_active=4).bids(graph)
+
+    assert bids
+    assert bids[0].index == 1
+    assert "struktureller Zeuge" in bids[0].reason
+
+
+def test_v175_delta_engine_verifies_weak_structural_witness():
+    from k3q_native.crystal import CrystalGraph
+    from k3q_native.delta_engine import SpeculativeDeltaEngine
+
+    graph = CrystalGraph(max_nodes=16)
+    graph.add_node("3 mal 12 ist 36.", "daten", confidence=0.60, importance=0.65, source="math_skill_witness", trust=0.50)
+    engine = SpeculativeDeltaEngine()
+
+    deltas = engine.propose(graph, [0], max_deltas=8)
+    kinds = {delta.kind for delta in deltas}
+    applied = engine.apply(graph, deltas, max_apply=8)
+
+    assert {"protect_witness", "verify_witness"} <= kinds
+    assert applied > 0
+    assert any(node.source == "tachyon" and "WitnessCheck" in node.text for node in graph.nodes)
+
+
+def test_v175_tachyon_trace_exposes_structural_hot_node(tmp_path):
+    from k3q_native.crystal import CrystalGraph
+    from k3q_native.latency import LatencyProfile
+    from k3q_native.proof_cache import ProofCache
+    from k3q_native.reflex import ReflexStore
+    from k3q_native.tachyon import TachyonReflexEngine
+    from k3q_native.verifier import CognitiveImmuneSystem
+
+    graph = CrystalGraph(max_nodes=16)
+    graph.add_node("neutraler stabiler datenpunkt", "daten", confidence=0.95, importance=0.30, source="input", trust=0.95)
+    graph.add_node("3 mal 12 ist 36.", "daten", confidence=0.65, importance=0.70, source="math_skill_witness", trust=0.62)
+    tachyon = TachyonReflexEngine(
+        CognitiveImmuneSystem(threshold=0.48),
+        ReflexStore(tmp_path / "reflex.jsonl"),
+        ProofCache(tmp_path / "proof.jsonl"),
+    )
+
+    _graph, _report, trace = tachyon.run(graph, LatencyProfile.from_mode("schnell"))
+
+    assert any("source=math_skill_witness" in note for note in trace.notes)
 
 
 def test_v173_chat_control_handles_casual_and_capability_without_binding(tmp_path):
@@ -3033,6 +3118,43 @@ def test_v173_safe_chat_control_preempts_wrong_fuzzy_binding(tmp_path):
     assert "sprachliche Einheit" not in answer
     assert eng.last_release_decision is not None
     assert eng.last_release_decision.source.startswith("chat-control")
+
+
+def test_v176_unknown_definition_policy_does_not_preempt_native_release(tmp_path):
+    import json
+
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "unknown_definition": {
+                    "enabled": True,
+                    "answer": "Dazu habe ich keine sichere gelernte Antwort.",
+                    "preemptive": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = K3QNativeConfig(
+        root_dir=str(tmp_path),
+        hidden_size=16,
+        crystal_dim=16,
+        slot_dim=8,
+        tensor_slots=4,
+        max_seq_len=16,
+        crystal_slots=24,
+        arena_candidates=2,
+        chat_control_enabled=True,
+        chat_control_policy_path=str(policy),
+    )
+    eng = K3QNativeEngine(cfg)
+
+    answer, *_ = eng.chat("was ist foobar?", latency_mode="schnell")
+
+    assert "Dazu habe ich keine sichere gelernte Antwort" not in answer
+    if eng.last_release_decision is not None:
+        assert eng.last_release_decision.source != "chat-control-unknown_definition"
 
 
 def test_v173_long_truncated_memory_witness_is_rejected(tmp_path):

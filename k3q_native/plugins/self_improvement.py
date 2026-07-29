@@ -509,6 +509,7 @@ class SelfImprovementPlugin:
         accepted = (
             scores.get("utility", 0.0) >= _cfg_float(self.cfg, "self_improvement_soft_gate", 0.45)
             and scores.get("prompt_quality", 0.0) >= _cfg_float(self.cfg, "self_improvement_prompt_quality_gate", 0.60)
+            and scores.get("structure", 0.0) >= 0.45
             and "generation_failed" not in generation_reasons
         )
         if scores.get("risk", 1.0) > _cfg_float(self.cfg, "self_improvement_risk_gate", 0.35):
@@ -647,16 +648,26 @@ class SelfImprovementPlugin:
             reasons.append("repeat_terms")
         risk = _clamp(risk)
 
-        actionable_markers = {
-            "analysiere", "ermittle", "erkläre", "finde", "lerne", "prüfe", "recherchiere",
-            "suche", "teste", "untersuche", "validiere", "verbessere", "vergleiche",
-        }
-        actionable = 1.0 if any(term in thought_terms for term in actionable_markers) else 0.0
+        length_band = 1.0 if 35 <= len(thought) <= 420 else 0.35
+        structure = 0.0
+        if "?" in thought:
+            structure += 0.28
+        if ":" in thought or ";" in thought or "," in thought:
+            structure += 0.18
+        if len(thought_terms) >= 4:
+            structure += 0.24
+        if len(thought_terms) <= 60:
+            structure += 0.12
+        if re.search(r"\d|[=<>]", thought):
+            structure += 0.08
+        if re.search(r"(?u)\b[^\W\d_]{5,}\b", thought):
+            structure += 0.10
+        structure = _clamp(structure)
         specificity = _clamp(len(thought_terms) / 12.0) * (1.0 if len(thought_terms) <= 60 else 0.5)
-        prompt_quality = _clamp(0.40 * context_score + 0.25 * novelty + 0.20 * actionable + 0.15 * specificity)
-        if actionable == 0.0:
+        prompt_quality = _clamp(0.32 * context_score + 0.16 * novelty + 0.26 * structure + 0.16 * specificity + 0.10 * length_band)
+        if structure < 0.30:
             risk = _clamp(risk + 0.18)
-            reasons.append("prompt_not_actionable")
+            reasons.append("prompt_structure_weak")
         if prompt_quality < _cfg_float(self.cfg, "self_improvement_prompt_quality_gate", 0.60):
             reasons.append("prompt_quality_below_gate")
         else:
@@ -706,6 +717,7 @@ class SelfImprovementPlugin:
             "novelty": round(novelty, 4),
             "risk": round(risk, 4),
             "prompt_quality": round(prompt_quality, 4),
+            "structure": round(structure, 4),
         }
         return scores, reasons
 
@@ -1282,3 +1294,4 @@ class SelfImprovementPlugin:
         self.state["processed_candidate_ids"] = processed[-5000:]
         self.state["accepted_self_training"] = int(self.state.get("accepted_self_training", 0) or 0) + len(candidate_ids)
         atomic_write_text(self.state_path, json.dumps(self.state, indent=2, ensure_ascii=False, sort_keys=True))
+

@@ -81,6 +81,52 @@ class CrystalTensorEncoder(nn.Module):
         return self.norm(gate * g + (1.0 - gate) * pooled)
 
 
+class CrystalTextEncoder(nn.Module):
+    """Trainable byte-level encoder for CrystalGraph node text.
+
+    The graph supplies explicit node roles and meta values, while node text
+    semantics are learned from bytes through the language-model loss.
+    """
+
+    def __init__(self, cfg: K3QNativeConfig) -> None:
+        super().__init__()
+        self.dim = int(getattr(cfg, "crystal_text_dim", 0) or 0)
+        if self.dim > 0:
+            self.byte_embed = nn.Embedding(cfg.vocab_size, self.dim, padding_idx=0)
+            self.node_proj = TernaryLinear(self.dim + 8, cfg.hidden_size)
+            self.gate = TernaryLinear(cfg.hidden_size * 2, cfg.hidden_size)
+            self.norm = nn.LayerNorm(cfg.hidden_size)
+        else:
+            self.byte_embed = None
+            self.node_proj = None
+            self.gate = None
+            self.norm = nn.Identity()
+
+    def forward(
+        self,
+        node_ids: Optional[torch.Tensor],
+        node_text_mask: Optional[torch.Tensor],
+        slot_mask: torch.Tensor,
+        meta: torch.Tensor,
+        base: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.byte_embed is None or self.node_proj is None or self.gate is None:
+            return torch.zeros_like(base)
+        if node_ids is None or node_text_mask is None:
+            node_ids = torch.full((*slot_mask.shape, 1), 3, dtype=torch.long, device=base.device)
+            node_text_mask = slot_mask.float().unsqueeze(-1)
+        ids = node_ids.long().clamp(min=0, max=self.byte_embed.num_embeddings - 1)
+        text_mask = node_text_mask.float()
+        byte_vecs = self.byte_embed(ids) * text_mask.unsqueeze(-1)
+        node_vecs = byte_vecs.sum(dim=2) / text_mask.sum(dim=2, keepdim=True).clamp(min=1.0)
+        node_input = torch.cat([node_vecs, meta.float()], dim=-1)
+        node_hidden = torch.tanh(self.node_proj(node_input))
+        weights = slot_mask.float().unsqueeze(-1)
+        pooled = (node_hidden * weights).sum(dim=1) / weights.sum(dim=1).clamp(min=1.0)
+        gate = torch.sigmoid(self.gate(torch.cat([base, pooled], dim=-1)))
+        return self.norm(gate * pooled)
+
+
 class ByteNgramEncoder(nn.Module):
     """Factorized byte bigram/trigram features without an external tokenizer.
 
@@ -149,7 +195,7 @@ class CrystalSequenceMemory(nn.Module):
         return memory, valid
 
     def read(self, h: torch.Tensor, memory: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-        if self.slots <= 0 or self.read_gate is None or not bool(valid.any()):
+        if self.slots <= 0 or self.read_gate is None:
             return h
         scores = torch.einsum("bh,bmh->bm", h, memory) * (h.size(-1) ** -0.5)
         scores = scores.masked_fill(~valid, -1e4)
@@ -186,6 +232,7 @@ class FractalCrystalLM(nn.Module):
         self.ngram_encoder = ByteNgramEncoder(cfg)
         self.phase_embed = nn.Embedding(cfg.num_phases, cfg.hidden_size)
         self.crystal_encoder = CrystalTensorEncoder(cfg)
+        self.crystal_text_encoder = CrystalTextEncoder(cfg)
         self.cell = TernaryGRUCell(cfg.hidden_size, cfg.hidden_size)
         self.prompt_cell = TernaryGRUCell(cfg.hidden_size, cfg.hidden_size)
         self.phase_gate = TernaryLinear(cfg.hidden_size * 2, cfg.hidden_size)
@@ -211,8 +258,18 @@ class FractalCrystalLM(nn.Module):
             if isinstance(module, TernaryLinear):
                 module._cached_quantized_weight = module.quantized_weight() if enabled else None
 
-    def initial_state(self, global_vec: torch.Tensor, slots: torch.Tensor, mask: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(self.crystal_encoder(global_vec, slots, mask, meta))
+    def initial_state(
+        self,
+        global_vec: torch.Tensor,
+        slots: torch.Tensor,
+        mask: torch.Tensor,
+        meta: torch.Tensor,
+        node_ids: Optional[torch.Tensor] = None,
+        node_text_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        base = self.crystal_encoder(global_vec, slots, mask, meta)
+        learned_nodes = self.crystal_text_encoder(node_ids, node_text_mask, mask, meta, base)
+        return torch.tanh(base + learned_nodes)
 
     def apply_prompt_anchor(self, h: torch.Tensor, prompt_anchor: torch.Tensor) -> torch.Tensor:
         gate = torch.sigmoid(self.prompt_anchor_gate(torch.cat([h, prompt_anchor], dim=-1)))
@@ -227,20 +284,26 @@ class FractalCrystalLM(nn.Module):
         slots: torch.Tensor,
         mask: torch.Tensor,
         meta: torch.Tensor,
+        node_ids: Optional[torch.Tensor] = None,
+        node_text_mask: Optional[torch.Tensor] = None,
         prompt_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         bsz, seq_len = input_ids.shape
-        p = self.initial_state(global_vec, slots, mask, meta)
+        p = self.initial_state(global_vec, slots, mask, meta, node_ids, node_text_mask)
         if prompt_mask is None:
             prompt_mask = input_ids != 0
         prompt_mask = prompt_mask.to(input_ids.device).bool()
         features = self.token_features(input_ids)
-        for t in range(seq_len):
+        prompt_cols = prompt_mask.any(dim=0)
+        active_positions = prompt_cols.nonzero(as_tuple=False).flatten()
+        if active_positions.numel() == 0:
+            return self.norm(p)
+        prompt_limit = min(seq_len, int(active_positions[-1].detach().cpu()) + 1)
+        phase_ids = torch.arange(prompt_limit, dtype=torch.long, device=input_ids.device) % self.cfg.num_phases
+        phases = self.phase_embed(phase_ids)
+        for t in range(prompt_limit):
             active = prompt_mask[:, t]
-            if not bool(active.any()):
-                continue
-            phase_ids = torch.full((bsz,), t % self.cfg.num_phases, dtype=torch.long, device=input_ids.device)
-            phase = self.phase_embed(phase_ids)
+            phase = phases[t].unsqueeze(0).expand(bsz, -1)
             x = features[:, t] + phase
             p2 = self.prompt_cell(x, p)
             p2 = self.state_adapter(p2)
@@ -254,6 +317,8 @@ class FractalCrystalLM(nn.Module):
         slots: torch.Tensor,
         mask: torch.Tensor,
         meta: torch.Tensor,
+        node_ids: Optional[torch.Tensor] = None,
+        node_text_mask: Optional[torch.Tensor] = None,
         targets: Optional[torch.Tensor] = None,
         target_weights: Optional[torch.Tensor] = None,
         prompt_mask: Optional[torch.Tensor] = None,
@@ -266,6 +331,8 @@ class FractalCrystalLM(nn.Module):
                 slots,
                 mask,
                 meta,
+                node_ids=node_ids,
+                node_text_mask=node_text_mask,
                 targets=targets,
                 target_weights=target_weights,
                 prompt_mask=prompt_mask,
@@ -280,27 +347,45 @@ class FractalCrystalLM(nn.Module):
         slots: torch.Tensor,
         mask: torch.Tensor,
         meta: torch.Tensor,
+        node_ids: Optional[torch.Tensor] = None,
+        node_text_mask: Optional[torch.Tensor] = None,
         targets: Optional[torch.Tensor] = None,
         target_weights: Optional[torch.Tensor] = None,
         prompt_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         bsz, seq_len = input_ids.shape
-        h = self.initial_state(global_vec, slots, mask, meta)
+        h = self.initial_state(global_vec, slots, mask, meta, node_ids, node_text_mask)
         memory, memory_valid = self.sequence_memory.empty(bsz, self.cfg.hidden_size, input_ids.device)
         memory_stride = max(1, int(self.cfg.sequence_memory_stride))
         logits = []
         features = self.token_features(input_ids)
-        encoded_prompt_anchor = self.encode_prompt(input_ids, global_vec, slots, mask, meta, prompt_mask=prompt_mask)
+        phase_ids = torch.arange(seq_len, dtype=torch.long, device=input_ids.device) % self.cfg.num_phases
+        phases = self.phase_embed(phase_ids)
+        encoded_prompt_anchor = self.encode_prompt(
+            input_ids,
+            global_vec,
+            slots,
+            mask,
+            meta,
+            node_ids=node_ids,
+            node_text_mask=node_text_mask,
+            prompt_mask=prompt_mask,
+        )
         prompt_anchor = encoded_prompt_anchor
         has_anchor = torch.zeros((bsz,), dtype=torch.bool, device=input_ids.device)
         loss_targets_for_anchor = None
+        first_answer_t = seq_len
+        last_answer_t = -1
         if targets is not None:
             loss_targets_for_anchor = targets.long().masked_fill(targets.long() == 0, -100)
+            answer_positions = (loss_targets_for_anchor != -100).any(dim=0).nonzero(as_tuple=False).flatten()
+            if answer_positions.numel() > 0:
+                first_answer_t = int(answer_positions[0].detach().cpu())
+                last_answer_t = int(answer_positions[-1].detach().cpu())
             if prompt_mask is not None:
                 has_anchor = prompt_mask.to(input_ids.device).bool().any(dim=1)
         for t in range(seq_len):
-            phase_ids = torch.full((bsz,), t % self.cfg.num_phases, dtype=torch.long, device=input_ids.device)
-            phase = self.phase_embed(phase_ids)
+            phase = phases[t].unsqueeze(0).expand(bsz, -1)
             x = features[:, t] + phase
             x = self.dropout(x)
             h2 = self.cell(x, h)
@@ -317,7 +402,7 @@ class FractalCrystalLM(nn.Module):
                 prompt_anchor = torch.where(new_anchor.unsqueeze(-1), h, prompt_anchor)
                 has_anchor = has_anchor | new_anchor
                 use_anchor = is_answer_step & has_anchor
-                if bool(use_anchor.any()):
+                if first_answer_t <= t <= last_answer_t:
                     anchored_h = self.apply_prompt_anchor(h, prompt_anchor)
                     h_for_logits = torch.where(use_anchor.unsqueeze(-1), anchored_h, h)
                     h = h_for_logits
@@ -391,7 +476,11 @@ class FractalCrystalLM(nn.Module):
     ) -> List[int]:
         self.eval()
         global_vec, slots, mask, meta = crystal_tensor.as_torch(device)
-        h = self.initial_state(global_vec, slots, mask, meta)
+        if hasattr(crystal_tensor, "node_text_as_torch"):
+            node_ids, node_text_mask = crystal_tensor.node_text_as_torch(device)
+        else:
+            node_ids = node_text_mask = None
+        h = self.initial_state(global_vec, slots, mask, meta, node_ids, node_text_mask)
         memory, memory_valid = self.sequence_memory.empty(1, self.cfg.hidden_size, global_vec.device)
         memory_stride = max(1, int(self.cfg.sequence_memory_stride))
         ids = [int(i) for i in prefix_ids]
@@ -403,7 +492,16 @@ class FractalCrystalLM(nn.Module):
         context_ids = ids[-self.cfg.max_seq_len :]
         prompt_ids = torch.tensor([context_ids], dtype=torch.long, device=device)
         prompt_mask = torch.ones_like(prompt_ids, dtype=torch.bool, device=device)
-        prompt_anchor = self.encode_prompt(prompt_ids, global_vec, slots, mask, meta, prompt_mask=prompt_mask)
+        prompt_anchor = self.encode_prompt(
+            prompt_ids,
+            global_vec,
+            slots,
+            mask,
+            meta,
+            node_ids=node_ids,
+            node_text_mask=node_text_mask,
+            prompt_mask=prompt_mask,
+        )
         previous2 = 0
         previous = 0
         for t, idx in enumerate(context_ids[:-1]):
@@ -515,6 +613,8 @@ def _config_snapshot(cfg: K3QNativeConfig) -> Dict[str, object]:
         "prompt_anchor_min_mix": getattr(cfg, "prompt_anchor_min_mix", 0.18),
         "byte_ngram_buckets": cfg.byte_ngram_buckets,
         "byte_ngram_dim": cfg.byte_ngram_dim,
+        "crystal_text_dim": getattr(cfg, "crystal_text_dim", 0),
+        "crystal_text_bytes": getattr(cfg, "crystal_text_bytes", 0),
         "sequence_memory_slots": cfg.sequence_memory_slots,
         "sequence_memory_stride": cfg.sequence_memory_stride,
         "state_ffn_rank": cfg.state_ffn_rank,
@@ -553,6 +653,8 @@ _CHECKPOINT_INT_LIMITS = {
     "max_seq_len": (2, 65536),
     "byte_ngram_buckets": (0, 65536),
     "byte_ngram_dim": (0, 1024),
+    "crystal_text_dim": (0, 2048),
+    "crystal_text_bytes": (1, 4096),
     "sequence_memory_slots": (0, 256),
     "sequence_memory_stride": (1, 4096),
     "state_ffn_rank": (0, 8192),
@@ -568,6 +670,7 @@ _CHECKPOINT_SHAPE_FIELDS = {
     "num_phases",
     "byte_ngram_buckets",
     "byte_ngram_dim",
+    "crystal_text_dim",
     "sequence_memory_slots",
     "state_ffn_rank",
 }

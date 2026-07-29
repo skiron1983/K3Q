@@ -504,6 +504,7 @@ def run_controller_stage(
         str(args.min_eval_delta),
         "--max-eval-regression",
         str(args.max_eval_regression),
+        "--loss-success-gate",
         "--no-rollback-on-fail",
     ]
     if args.no_anchor_replay:
@@ -647,7 +648,7 @@ def main() -> None:
     parser.add_argument("--max-segments", type=int, default=0)
     parser.add_argument("--mode", default="sft", choices=["sft", "pretrain", "repair", "antiphase"])
     parser.add_argument("--gate-mode", default="mini", choices=["mini", "quick", "full"])
-    parser.add_argument("--max-steps", type=int, default=10000)
+    parser.add_argument("--max-steps", type=int, default=30000)
     parser.add_argument("--chunk-steps", type=int, default=500)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--batch", type=int, default=8)
@@ -662,7 +663,7 @@ def main() -> None:
     parser.add_argument("--lr-ramp-max-lr", type=float, default=3.0e-4)
     parser.add_argument("--disable-lr-ramp", action="store_true")
     parser.add_argument("--chunk-eval-samples", type=int, default=8)
-    parser.add_argument("--success-patience", type=int, default=3)
+    parser.add_argument("--success-patience", type=int, default=2)
     parser.add_argument("--plateau-patience", type=int, default=0)
     parser.add_argument("--regression-patience", type=int, default=2)
     parser.add_argument("--target-eval-loss", type=float, default=1.1)

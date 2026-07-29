@@ -169,7 +169,7 @@
     }
   ],
   "unknown_definition": {
-    "enabled": true,
+    "enabled": false,
     "answer": "Dazu habe ich keine sichere gelernte Antwort. Ich sollte erst eine verlaessliche Quelle oder passende Trainingsdaten pruefen.",
     "confidence": 0.55
   },

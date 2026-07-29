@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import re
 import unicodedata
 from pathlib import Path
 from typing import Any, Optional
+
+from .config import load_config
+from .log import logger
 
 
 @dataclass(frozen=True)
@@ -49,11 +51,12 @@ class ChatControl:
     def _load_policy(path: Path | None) -> dict[str, Any]:
         if path and path.exists():
             try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
+                loaded = load_config(path)
                 if isinstance(loaded, dict):
                     return loaded
-            except (OSError, json.JSONDecodeError):
-                pass
+            except RuntimeError:
+                logger.exception("ChatControl: invalid policy file %s", path)
+                raise
         return {}
 
     def reload(self) -> None:

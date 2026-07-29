@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation, getcontext
 from fractions import Fraction
 import re
 import unicodedata
-from typing import Callable, Optional
+from typing import Optional
 
 
 getcontext().prec = 28
@@ -28,6 +28,7 @@ class MathSkill:
     """
 
     _NUMBER = r"([-+]?\d+(?:[.,]\d+)?)"
+    _QUESTION_PREFIX = r"(?:was ist|wie viel ist|wieviel ist|wie viel sind|wieviel sind|wie viel|wieviel|rechne|berechne)"
 
     def __init__(self, *, enabled: bool = False, max_abs_value: float = 1_000_000_000.0) -> None:
         self.enabled = bool(enabled)
@@ -47,7 +48,7 @@ class MathSkill:
             self._solve_fraction,
             self._solve_linear_equation,
             self._solve_ratio,
-            self._solve_geometry_and_words,
+            self._solve_work_rate,
         ):
             result = solver(text)
             if result is not None:
@@ -101,30 +102,177 @@ class MathSkill:
         return re.fullmatch(pattern, text, flags=re.IGNORECASE)
 
     def _solve_binary_arithmetic(self, text: str) -> Optional[MathSkillResult]:
-        n = self._NUMBER
-        patterns: list[tuple[str, str, Callable[[Decimal, Decimal], Optional[Decimal]], str]] = [
-            (rf"(?:was ist|rechne|berechne)?\s*{n}\s*(?:\+|plus|pluss)\s*{n}", "plus", lambda a, b: a + b, "{a} plus {b} ist {r}."),
-            (rf"(?:was ist|rechne|berechne)?\s*{n}\s*(?:-|minus|minnus)\s*{n}", "minus", lambda a, b: a - b, "{a} minus {b} ist {r}."),
-            (rf"(?:was ist|rechne|berechne)?\s*{n}\s*(?:\*|x|mal|mahl)\s*{n}", "multiply", lambda a, b: a * b, "{a} mal {b} ist {r}."),
-            (rf"(?:was ist|rechne|berechne)?\s*{n}\s*(?:/|geteilt durch|durch)\s*{n}", "divide", self._divide, "{a} geteilt durch {b} ist {r}."),
-            (rf"addiere\s+{n}\s+und\s+{n}", "plus", lambda a, b: a + b, "{a} plus {b} ist {r}."),
-            (rf"subtrahiere\s+{n}\s+von\s+{n}", "minus", lambda a, b: b - a, "{b} minus {a} ist {r}."),
-            (rf"multipliziere\s+{n}\s+mit\s+{n}", "multiply", lambda a, b: a * b, "{a} mal {b} ist {r}."),
-            (rf"dividiere\s+{n}\s+durch\s+{n}", "divide", self._divide, "{a} geteilt durch {b} ist {r}."),
+        expression = self._extract_arithmetic_expression(text)
+        if expression is None:
+            return None
+        tokens = self._tokenize_arithmetic_expression(expression)
+        if tokens is None:
+            return None
+        result = self._evaluate_arithmetic_tokens(tokens)
+        if result is None or abs(result) > self.max_abs_value:
+            return None
+        operators = [token for token in tokens if token in {"+", "-", "*", "/"}]
+        if not operators:
+            return None
+        kind_by_operator = {"+": "plus", "-": "minus", "*": "multiply", "/": "divide"}
+        kind = kind_by_operator.get(operators[0], "arithmetic") if len(set(operators)) == 1 else "arithmetic_expression"
+        readable = self._format_arithmetic_expression(tokens)
+        return MathSkillResult(f"{readable} ist {self._fmt(result)}.", kind, notes=("guarded-expression-parser",))
+
+    def _extract_arithmetic_expression(self, text: str) -> Optional[str]:
+        value = f" {text or ''} "
+        replacements = [
+            (r"\bgeteilt\s+durch\b", " / "),
+            (r"\bdividiert\s+durch\b", " / "),
+            (r"\bplus\b|\bpluss\b", " + "),
+            (r"\bminus\b|\bminnus\b", " - "),
+            (r"\bmal\b|\bmahl\b|\bmultipliziert\s+mit\b", " * "),
+            (r"\bdurch\b", " / "),
         ]
-        for pattern, kind, op, template in patterns:
-            match = self._match(pattern, text)
-            if not match:
+        for pattern, replacement in replacements:
+            value = re.sub(pattern, replacement, value, flags=re.IGNORECASE)
+        value = re.sub(rf"^\s*(?:{self._QUESTION_PREFIX})\s+", "", value.strip(), flags=re.IGNORECASE)
+        value = re.sub(r"\s+(?:aus|gleich|ergibt|ergebnis)\s*$", "", value.strip(), flags=re.IGNORECASE)
+        value = " ".join(value.split())
+        if not re.search(r"\d", value) or not re.search(r"[+\-*/]", value):
+            return None
+        return value
+
+    def _tokenize_arithmetic_expression(self, expression: str) -> Optional[list[str]]:
+        tokens: list[str] = []
+        index = 0
+        previous_is_operator = True
+        while index < len(expression):
+            char = expression[index]
+            if char.isspace():
+                index += 1
                 continue
-            nums = self._numbers(match.group(1), match.group(2))
-            if nums is None:
+            if char in "*/()+-":
+                if (
+                    char in "+-"
+                    and previous_is_operator
+                    and index + 1 < len(expression)
+                    and (expression[index + 1].isdigit() or expression[index + 1] in ".,")
+                ):
+                    end = index + 1
+                    while end < len(expression) and (expression[end].isdigit() or expression[end] in ".,"):
+                        end += 1
+                    number = self._num(expression[index:end])
+                    if number is None:
+                        return None
+                    tokens.append(self._fmt(number))
+                    index = end
+                    previous_is_operator = False
+                    continue
+                tokens.append(char)
+                previous_is_operator = char != ")"
+                index += 1
+                continue
+            if char.isdigit() or char in ".,":
+                end = index + 1
+                while end < len(expression) and (expression[end].isdigit() or expression[end] in ".,"):
+                    end += 1
+                number = self._num(expression[index:end])
+                if number is None:
+                    return None
+                tokens.append(self._fmt(number))
+                index = end
+                previous_is_operator = False
+                continue
+            if char == "x" and not previous_is_operator:
+                tokens.append("*")
+                previous_is_operator = True
+                index += 1
+                continue
+            return None
+        if not self._tokens_are_safe_expression(tokens):
+            return None
+        return tokens
+
+    def _tokens_are_safe_expression(self, tokens: list[str]) -> bool:
+        if len(tokens) < 3:
+            return False
+        operators = {"+", "-", "*", "/"}
+        number_count = 0
+        operator_count = 0
+        balance = 0
+        previous = ""
+        for token in tokens:
+            if token == "(":
+                balance += 1
+            elif token == ")":
+                balance -= 1
+                if balance < 0:
+                    return False
+            elif token in operators:
+                operator_count += 1
+                if previous in {"", "(", "+", "-", "*", "/"}:
+                    return False
+            else:
+                if self._num(token) is None:
+                    return False
+                number_count += 1
+                if previous not in {"", "(", "+", "-", "*", "/"}:
+                    return False
+            previous = token
+        return balance == 0 and number_count >= 2 and operator_count >= 1 and previous not in operators | {"("}
+
+    def _evaluate_arithmetic_tokens(self, tokens: list[str]) -> Optional[Decimal]:
+        precedence = {"+": 1, "-": 1, "*": 2, "/": 2}
+        output: list[str] = []
+        operators: list[str] = []
+        for token in tokens:
+            if self._num(token) is not None:
+                output.append(token)
+            elif token in precedence:
+                while operators and operators[-1] in precedence and precedence[operators[-1]] >= precedence[token]:
+                    output.append(operators.pop())
+                operators.append(token)
+            elif token == "(":
+                operators.append(token)
+            elif token == ")":
+                while operators and operators[-1] != "(":
+                    output.append(operators.pop())
+                if not operators or operators.pop() != "(":
+                    return None
+            else:
                 return None
-            result = op(nums[0], nums[1])
-            if result is None or abs(result) > self.max_abs_value:
+        while operators:
+            op = operators.pop()
+            if op in {"(", ")"}:
                 return None
-            answer = template.format(a=self._fmt(nums[0]), b=self._fmt(nums[1]), r=self._fmt(result))
-            return MathSkillResult(answer, kind, notes=("guarded-arithmetic",))
-        return None
+            output.append(op)
+        stack: list[Decimal] = []
+        for token in output:
+            number = self._num(token)
+            if number is not None:
+                stack.append(number)
+                continue
+            if len(stack) < 2:
+                return None
+            right = stack.pop()
+            left = stack.pop()
+            if token == "+":
+                stack.append(left + right)
+            elif token == "-":
+                stack.append(left - right)
+            elif token == "*":
+                stack.append(left * right)
+            elif token == "/":
+                divided = self._divide(left, right)
+                if divided is None:
+                    return None
+                stack.append(divided)
+            else:
+                return None
+        return stack[0] if len(stack) == 1 else None
+
+    def _format_arithmetic_expression(self, tokens: list[str]) -> str:
+        names = {"+": "plus", "-": "minus", "*": "mal", "/": "geteilt durch"}
+        parts = [names.get(token, token) for token in tokens]
+        text = " ".join(parts)
+        text = text.replace("( ", "(").replace(" )", ")")
+        return text
 
     def _divide(self, left: Decimal, right: Decimal) -> Optional[Decimal]:
         if right == 0:
@@ -280,24 +428,39 @@ class MathSkill:
             notes=("guarded-ratio",),
         )
 
-    def _solve_geometry_and_words(self, text: str) -> Optional[MathSkillResult]:
+    def _solve_work_rate(self, text: str) -> Optional[MathSkillResult]:
         n = self._NUMBER
-        match = self._match(rf"lena hat {n} euro und bekommt {n} euro dazu wie viel hat sie jetzt", text)
-        if match:
-            nums = self._numbers(match.group(1), match.group(2))
+        need = r"(?:brauchen|braucht|br\w{0,3}uch\w*|benoetigen|benoetigt)"
+        how_long = r"(?:wie\s*(?:lange|lang|land)|wielange|wielang|wieland)"
+        unit = r"(minuten?|stunden?|tage?)"
+        actor = r"([^\W\d_]{3,32})\w*"
+        patterns = [
+            rf"{n}\s+{actor}\s+{need}\s+(?:fuer\s+)?(.+?)\s+{n}\s+{unit}\s+{how_long}\s+{need}\s+{n}\s+{actor}",
+            rf"{n}\s+{actor}\s+{need}\s+{n}\s+{unit}\s+(?:fuer\s+)?(.+?)\s+{how_long}\s+{need}\s+{n}\s+{actor}",
+        ]
+        for index, pattern in enumerate(patterns):
+            match = self._match(pattern, text)
+            if not match:
+                continue
+            if index == 0:
+                first_raw, actor_one, _task, time_raw, unit_raw, second_raw, actor_two = match.groups()
+            else:
+                first_raw, actor_one, time_raw, unit_raw, _task, second_raw, actor_two = match.groups()
+            nums = self._numbers(first_raw, time_raw, second_raw)
             if nums is None:
                 return None
-            return MathSkillResult(f"Lena hat jetzt {self._fmt(nums[0] + nums[1])} Euro.", "word_addition", notes=("guarded-word",))
-        match = self._match(rf"ein lager hat {n} teile es werden {n} teile entnommen wie viele bleiben", text)
-        if match:
-            nums = self._numbers(match.group(1), match.group(2))
-            if nums is None:
+            first_count, first_time, second_count = nums
+            if first_count <= 0 or first_time < 0 or second_count <= 0:
                 return None
-            return MathSkillResult(f"Es bleiben {self._fmt(nums[0] - nums[1])} Teile.", "word_subtraction", notes=("guarded-word",))
-        match = self._match(rf"ein rechteck ist {n} cm lang und {n} cm breit wie gross ist die flaeche", text)
-        if match:
-            nums = self._numbers(match.group(1), match.group(2))
-            if nums is None:
+            result = first_count * first_time / second_count
+            if abs(result) > self.max_abs_value:
                 return None
-            return MathSkillResult(f"Die Flaeche ist {self._fmt(nums[0])} mal {self._fmt(nums[1])} = {self._fmt(nums[0] * nums[1])} Quadratzentimeter.", "geometry", notes=("guarded-geometry",))
+            return MathSkillResult(
+                (
+                    f"{self._fmt(first_count)} {actor_one} brauchen {self._fmt(first_time)} {unit_raw}. "
+                    f"Bei {self._fmt(second_count)} {actor_two} sind es {self._fmt(result)} {unit_raw}."
+                ),
+                "work_rate",
+                notes=("guarded-work-rate", "inverse-proportion"),
+            )
         return None

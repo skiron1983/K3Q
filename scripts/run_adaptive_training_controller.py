@@ -843,6 +843,7 @@ def main() -> None:
     parser.add_argument("--target-gate-score", type=float, default=1.0)
     parser.add_argument("--min-eval-delta", type=float, default=0.005)
     parser.add_argument("--max-eval-regression", type=float, default=0.08)
+    parser.add_argument("--loss-success-gate", action="store_true")
     parser.add_argument("--no-rollback-on-fail", action="store_true")
     args = parser.parse_args()
 
@@ -869,12 +870,12 @@ def main() -> None:
         regression_patience=max(1, int(args.regression_patience)),
         target_train_loss=float(args.target_train_loss or 0.0),
         target_eval_loss=target_eval_loss,
-        target_gate_score=float(args.target_gate_score),
+        target_gate_score=0.0 if bool(args.loss_success_gate) else float(args.target_gate_score),
         min_eval_delta=float(args.min_eval_delta),
         max_eval_regression=float(args.max_eval_regression),
         lr_reduce_factor=max(0.05, min(0.95, float(args.lr_reduce_factor))),
         min_lr=float(args.min_lr),
-        require_gate_pass=True,
+        require_gate_pass=not bool(args.loss_success_gate),
     )
 
     cfg.replay_enabled = False
@@ -901,6 +902,7 @@ def main() -> None:
             "lr_ramp_target_eval_loss": lr_ramp_target_eval_loss,
             "chunk_eval_samples": int(args.chunk_eval_samples),
             "success_patience": thresholds.success_patience,
+            "loss_success_gate": bool(args.loss_success_gate),
             "plateau_patience": thresholds.plateau_patience,
             "regression_patience": thresholds.regression_patience,
             "target_train_loss": thresholds.target_train_loss,

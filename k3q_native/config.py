@@ -35,6 +35,8 @@ class K3QNativeConfig:
     # recurrent context bank and a low-rank nonlinear state adapter.
     byte_ngram_buckets: int = 2048
     byte_ngram_dim: int = 32
+    crystal_text_dim: int = 96
+    crystal_text_bytes: int = 96
     sequence_memory_slots: int = 8
     sequence_memory_stride: int = 16
     state_ffn_rank: int = 96
@@ -83,7 +85,7 @@ class K3QNativeConfig:
     crystal_cycles: int = 8
     training_crystal_slots: int = 128
     training_crystal_cycles: int = 2
-    training_max_seq_len: int = 384
+    training_max_seq_len: int = 256
     training_eval_samples: int = 32
     training_num_workers: int = -1  # -1 = auto for accelerator training
     training_eval_num_workers: int = -1
@@ -233,8 +235,16 @@ class K3QNativeConfig:
             cfg = cls()
             cfg.save(path)
             return cfg
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Konfigurationsdatei ist kein gueltiges JSON: {path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Konfigurationsdatei muss ein JSON-Objekt sein: {path}")
         valid = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+        unknown = sorted(str(k) for k in data if k not in valid)
+        if unknown:
+            raise RuntimeError(f"Unbekannte K3Q-Konfigurationskeys in {path}: {', '.join(unknown)}")
         obj = cls(**{k: v for k, v in data.items() if k in valid})
         for migrated_gate in (
             "release_prompt_known_gate",
@@ -247,7 +257,10 @@ class K3QNativeConfig:
         obj.project_name = cls.project_name
         obj.training_enabled = True
         obj.enforce_no_external_llm = True
-        return obj.validate()
+        try:
+            return obj.validate()
+        except ValueError as exc:
+            raise RuntimeError(f"Ungueltige K3Q-Konfiguration in {path}: {exc}") from exc
 
     def validate(self) -> "K3QNativeConfig":
         """Reject values that can crash, corrupt, or unboundedly size the model."""
@@ -314,6 +327,8 @@ class K3QNativeConfig:
         for name, minimum, maximum in (
             ("byte_ngram_buckets", 0, 65536),
             ("byte_ngram_dim", 0, 1024),
+            ("crystal_text_dim", 0, 2048),
+            ("crystal_text_bytes", 1, 4096),
             ("sequence_memory_slots", 0, 256),
             ("sequence_memory_stride", 1, 4096),
             ("state_ffn_rank", 0, 8192),
@@ -338,7 +353,61 @@ class K3QNativeConfig:
             errors.append("math_skill_max_abs_value muss eine positive endliche Zahl sein")
         if errors:
             raise ValueError("Ungültige K3Q-Konfiguration: " + "; ".join(errors))
+        self._validate_paths(errors)
+        if errors:
+            raise ValueError("Ungueltige K3Q-Konfiguration: " + "; ".join(errors))
         return self
+
+    def _validate_paths(self, errors: list[str]) -> None:
+        """Validate that configured path directories exist or can be created.
+
+        Args:
+            errors: Shared validation error accumulator.
+        """
+        path_fields = {
+            "data_dir": "dir",
+            "checkpoint_dir": "dir",
+            "active_checkpoint": "file",
+            "train_corpus_path": "file",
+            "validation_corpus_path": "file",
+            "genome_pack_path": "file",
+            "eval_report_path": "file",
+            "memory_meta_path": "file",
+            "memory_vectors_path": "file",
+            "crystal_memory_path": "file",
+            "chat_control_policy_path": "file",
+            "safety_policy_path": "file",
+            "training_quarantine_path": "file",
+            "replay_dir": "dir",
+            "replay_last_new_samples_path": "file",
+            "reflex_store_path": "file",
+            "proof_cache_path": "file",
+            "self_improvement_store_path": "file",
+            "self_improvement_state_path": "file",
+            "self_improvement_queue_path": "file",
+            "self_improvement_verified_queue_path": "file",
+            "self_improvement_lookup_history_path": "file",
+            "self_improvement_reward_history_path": "file",
+            "self_improvement_benchmark_path": "file",
+            "self_improvement_training_history_path": "file",
+        }
+        root = Path(self.root_dir).expanduser()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            errors.append(f"root_dir kann nicht erstellt werden: {root} ({exc})")
+            return
+        for name, kind in path_fields.items():
+            raw = getattr(self, name, "")
+            if not isinstance(raw, str) or not raw.strip():
+                errors.append(f"{name} muss ein nicht-leerer Pfad-String sein")
+                continue
+            try:
+                target = self.resolve(raw)
+                directory = target if kind == "dir" else target.parent
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                errors.append(f"{name} Verzeichnis kann nicht erstellt werden: {raw} ({exc})")
 
     def save(self, path: str | Path) -> None:
         self.validate()
@@ -359,3 +428,120 @@ class K3QNativeConfig:
 
     def as_markdown(self) -> str:
         return "\n".join(f"- **{k}**: `{v}`" for k, v in asdict(self).items())
+
+
+def _require_type(value: object, expected: type | tuple[type, ...], key: str) -> None:
+    if not isinstance(value, expected):
+        if isinstance(expected, tuple):
+            names = " oder ".join(t.__name__ for t in expected)
+        else:
+            names = expected.__name__
+        raise RuntimeError(f"chat_control_policy.json: Key '{key}' erwartet {names}, erhalten {type(value).__name__}")
+
+
+def _require_number(value: object, key: str, minimum: float = 0.0, maximum: float = 1.0) -> None:
+    _require_type(value, (int, float), key)
+    if isinstance(value, bool) or not math.isfinite(float(value)) or not minimum <= float(value) <= maximum:
+        raise RuntimeError(f"chat_control_policy.json: Key '{key}' erwartet Zahl zwischen {minimum} und {maximum}, erhalten {value!r}")
+
+
+def _validate_string_list(value: object, key: str) -> None:
+    _require_type(value, list, key)
+    for index, item in enumerate(value):
+        _require_type(item, str, f"{key}[{index}]")
+
+
+def _validate_chat_control_policy(data: object) -> dict:
+    """Validate the local chat-control policy schema.
+
+    Args:
+        data: Parsed JSON object.
+
+    Returns:
+        The validated policy dictionary.
+
+    Raises:
+        RuntimeError: If a key has an invalid shape or value.
+    """
+    _require_type(data, dict, "$")
+    policy = data
+    allowed = {"version", "intents", "knowledge", "unknown_definition", "correction", "writing"}
+    unknown = sorted(str(k) for k in policy if k not in allowed)
+    if unknown:
+        raise RuntimeError(f"chat_control_policy.json: unbekannte Keys: {', '.join(unknown)}")
+    if "version" in policy:
+        _require_type(policy["version"], str, "version")
+    if "intents" in policy:
+        _require_type(policy["intents"], list, "intents")
+        for idx, item in enumerate(policy["intents"]):
+            _require_type(item, dict, f"intents[{idx}]")
+            _require_type(item.get("intent"), str, f"intents[{idx}].intent")
+            _validate_string_list(item.get("patterns"), f"intents[{idx}].patterns")
+            _require_type(item.get("answer"), str, f"intents[{idx}].answer")
+            if "confidence" in item:
+                _require_number(item["confidence"], f"intents[{idx}].confidence")
+    if "knowledge" in policy:
+        _require_type(policy["knowledge"], list, "knowledge")
+        for idx, item in enumerate(policy["knowledge"]):
+            _require_type(item, dict, f"knowledge[{idx}]")
+            _validate_string_list(item.get("aliases"), f"knowledge[{idx}].aliases")
+            _require_type(item.get("answer"), str, f"knowledge[{idx}].answer")
+            if "confidence" in item:
+                _require_number(item["confidence"], f"knowledge[{idx}].confidence")
+    if "unknown_definition" in policy:
+        item = policy["unknown_definition"]
+        _require_type(item, dict, "unknown_definition")
+        if "enabled" in item:
+            _require_type(item["enabled"], bool, "unknown_definition.enabled")
+        _require_type(item.get("answer"), str, "unknown_definition.answer")
+        if "confidence" in item:
+            _require_number(item["confidence"], "unknown_definition.confidence")
+        if "preemptive" in item:
+            _require_type(item["preemptive"], bool, "unknown_definition.preemptive")
+    if "correction" in policy:
+        item = policy["correction"]
+        _require_type(item, dict, "correction")
+        if "enabled" in item:
+            _require_type(item["enabled"], bool, "correction.enabled")
+        if "patterns" in item:
+            _validate_string_list(item["patterns"], "correction.patterns")
+        if "confidence" in item:
+            _require_number(item["confidence"], "correction.confidence")
+        if "replacements" in item:
+            _require_type(item["replacements"], dict, "correction.replacements")
+        if "regex_replacements" in item:
+            _require_type(item["regex_replacements"], list, "correction.regex_replacements")
+            for idx, row in enumerate(item["regex_replacements"]):
+                _require_type(row, dict, f"correction.regex_replacements[{idx}]")
+                _require_type(row.get("pattern"), str, f"correction.regex_replacements[{idx}].pattern")
+                _require_type(row.get("replacement"), str, f"correction.regex_replacements[{idx}].replacement")
+    if "writing" in policy:
+        item = policy["writing"]
+        _require_type(item, dict, "writing")
+        if "enabled" in item:
+            _require_type(item["enabled"], bool, "writing.enabled")
+        if "confidence" in item:
+            _require_number(item["confidence"], "writing.confidence")
+    return policy
+
+
+def load_config(path: str | Path = "configs/chat_control_policy.json") -> dict:
+    """Load and validate the local chat-control policy.
+
+    Args:
+        path: Path to the JSON policy file.
+
+    Returns:
+        Validated policy dictionary.
+
+    Raises:
+        RuntimeError: With exact key context for malformed JSON or schema errors.
+    """
+    policy_path = Path(path)
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(f"chat_control_policy.json kann nicht gelesen werden: {policy_path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"chat_control_policy.json ist kein gueltiges JSON: {policy_path}: {exc}") from exc
+    return _validate_chat_control_policy(data)

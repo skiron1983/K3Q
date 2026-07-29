@@ -8,6 +8,7 @@ from typing import Any, List
 from dataclasses import fields, replace
 import json
 import os
+import inspect
 import shutil
 import subprocess
 import sys
@@ -68,6 +69,18 @@ ACTIVE_TRAINING_STATES = {
     "best_snapshot",
     "accept_gate",
 }
+
+
+def _training_python_executable() -> str:
+    configured = os.environ.get("K3Q_TRAINING_PYTHON", "").strip()
+    if configured:
+        return configured
+    rocm_python = ROOT / ".venv_rocm" / "Scripts" / "python.exe"
+    if rocm_python.exists():
+        return str(rocm_python)
+    return sys.executable
+
+
 cfg = K3QNativeConfig.from_file(CONFIG_PATH)
 cfg.root_dir = str(ROOT)
 cfg.training_enabled = True
@@ -228,6 +241,7 @@ def planned_training_status() -> str:
             [
                 f"- Prozess: `{'läuft' if process_running else 'nicht aktiv'}`",
                 f"- PID: `{active.get('pid', '-')}`",
+                f"- Python: `{active.get('python', '-')}`",
                 f"- Run: `{active.get('run_dir', '-')}`",
                 f"- Upload: `{active.get('upload_dir', '-')}`",
             ]
@@ -333,13 +347,14 @@ def start_planned_training(files, train_limit, max_steps, batch, lr, final_gate,
     stderr = run_dir / "stderr.log"
     script = ROOT / "scripts" / "run_segmented_adaptive_training.py"
     train_limit_i = max(1, int(train_limit or 20000))
-    max_steps_i = max(1, int(max_steps or 3000))
+    max_steps_i = max(1, int(max_steps or 30000))
     batch_i = max(1, int(batch or 8))
     lr_f = float(lr or 6.0e-5)
     gate_f = float(final_gate or 1.1)
     ramp_target_f = float(ramp_target or 0.9)
+    training_python = _training_python_executable()
     cmd = [
-        sys.executable,
+        training_python,
         str(script),
         "--sources",
         *[str(p) for p in copied],
@@ -382,7 +397,7 @@ def start_planned_training(files, train_limit, max_steps, batch, lr, final_gate,
         "--segment-eval-loss-start",
         str(gate_f),
         "--success-patience",
-        "3",
+        "2",
         "--segment-rescue-rounds",
         "1",
         "--segment-rescue-steps",
@@ -426,6 +441,7 @@ def start_planned_training(files, train_limit, max_steps, batch, lr, final_gate,
         "run_dir": str(run_dir),
         "stdout": str(stdout),
         "stderr": str(stderr),
+        "python": training_python,
         "upload_dir": str(upload_dir),
         "sources": [str(p) for p in copied],
         "settings": {
@@ -437,16 +453,35 @@ def start_planned_training(files, train_limit, max_steps, batch, lr, final_gate,
             "lr_ramp_target_eval_loss": ramp_target_f,
             "mode": "sft",
             "segment_samples": 20000,
-            "success_patience": 3,
+            "success_patience": 2,
         },
     }
     ACTIVE_UI_RUN_PATH.write_text(json.dumps(active, indent=2, ensure_ascii=False), encoding="utf-8")
     return "Training gestartet.\n\n" + planned_training_status()
 
 
+def _chatbot_messages(history: object) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    for item in history or []:
+        if isinstance(item, dict):
+            role = str(item.get("role") or "")
+            content = str(item.get("content") or "")
+            if role in {"user", "assistant", "system"}:
+                messages.append({"role": role, "content": content})
+            continue
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            user_text = str(item[0] or "")
+            assistant_text = str(item[1] or "")
+            if user_text:
+                messages.append({"role": "user", "content": user_text})
+            if assistant_text:
+                messages.append({"role": "assistant", "content": assistant_text})
+    return messages
+
+
 def chat(message: str, history: List[dict], max_new: int, temperature: float, force_bootstrap: bool, latency_mode: str):
     if not message or not message.strip():
-        return history or [], "Noch kein Kristallzustand.", "Noch kein Immunsystem-Report.", "Noch keine Tachyon/Arena.", "Noch kein Genome.", "Noch keine CrystalRelease-Entscheidung."
+        return _chatbot_messages(history), "Noch kein Kristallzustand.", "Noch kein Immunsystem-Report.", "Noch keine Tachyon/Arena.", "Noch kein Genome.", "Noch keine CrystalRelease-Entscheidung."
     with ENGINE_LOCK:
         answer, crystal, report, arena, genome = engine.chat(
             message.strip(),
@@ -455,9 +490,10 @@ def chat(message: str, history: List[dict], max_new: int, temperature: float, fo
             force_bootstrap=bool(force_bootstrap),
             latency_mode=str(latency_mode),
         )
-    history = history or []
-    history = history + [{"role": "user", "content": message}, {"role": "assistant", "content": answer}]
-    return history, crystal, report, arena, genome, engine.release_status_markdown()
+    messages = _chatbot_messages(history)
+    messages.append({"role": "user", "content": message})
+    messages.append({"role": "assistant", "content": answer})
+    return messages, crystal, report, arena, genome, engine.release_status_markdown()
 
 
 def reset_chat():
@@ -889,6 +925,49 @@ def save_self_improvement_settings(
         return "Gespeichert.\n\n" + engine.self_improvement_status_markdown()
 
 
+def save_mobile_self_improvement_settings(
+    enabled,
+    mode,
+    allow_lookup,
+    allow_wikipedia,
+    allow_training,
+    interval,
+    action_gate,
+    risk_gate,
+    hq_root,
+    train_steps,
+    train_lr,
+    train_eval_gate,
+    require_idle,
+):
+    candidate = replace(cfg)
+    values = {
+        "self_improvement_plugin_enabled": bool(enabled),
+        "self_improvement_mode": str(mode),
+        "self_improvement_allow_source_lookup": bool(allow_lookup),
+        "self_improvement_allow_wikipedia_lookup": bool(allow_wikipedia),
+        "self_improvement_allow_self_training": bool(allow_training),
+        "self_improvement_interval_seconds": int(interval),
+        "self_improvement_action_gate": float(action_gate),
+        "self_improvement_risk_gate": float(risk_gate),
+        "self_improvement_hq_root": str(hq_root),
+        "self_improvement_self_train_max_steps": int(train_steps),
+        "self_improvement_self_train_lr": float(train_lr),
+        "self_improvement_self_train_eval_loss_gate": float(train_eval_gate),
+        "self_improvement_require_idle_for_self_train": bool(require_idle),
+    }
+    for name, value in values.items():
+        setattr(candidate, name, value)
+    candidate.validate()
+    replace(candidate, root_dir=".").save(CONFIG_PATH)
+    candidate.root_dir = str(ROOT)
+    for field in fields(cfg):
+        setattr(cfg, field.name, getattr(candidate, field.name))
+    with ENGINE_LOCK:
+        engine.reload_self_improvement_plugin()
+        return "Mobile-Konfiguration gespeichert.\n\n" + engine.self_improvement_status_markdown()
+
+
 def save_architecture_settings(
     hidden,
     crystal_dim,
@@ -988,13 +1067,14 @@ def _self_improvement_loop() -> None:
         interval = max(5, int(getattr(cfg, "self_improvement_interval_seconds", 60) or 60))
         try:
             if bool(getattr(cfg, "self_improvement_plugin_enabled", False)):
+                if _training_processes_active() or _status_is_active():
+                    SELF_IMPROVEMENT_STOP.wait(interval)
+                    continue
                 with ENGINE_LOCK:
                     engine.run_self_improvement_idle_tick(force=False)
                     if (
                         str(getattr(cfg, "self_improvement_mode", "observe")) == "learn"
                         and bool(getattr(cfg, "self_improvement_allow_self_training", False))
-                        and not _training_processes_active()
-                        and not _status_is_active()
                     ):
                         engine.process_self_improvement_learning_queue(
                             max_items=int(getattr(cfg, "self_improvement_max_queue_items_per_cycle", 1) or 1)
@@ -1041,19 +1121,77 @@ CSS = """
 #title { text-align: center; }
 .gradio-container { max-width: 1500px !important; margin: 0 auto; }
 textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-button { min-height: 42px; }
+button { min-height: 42px; touch-action: manipulation; }
 .prose table { display: block; max-width: 100%; overflow-x: auto; }
+input, textarea, select { max-width: 100%; }
+.mobile-priority {
+  border: 1px solid rgba(120, 120, 120, 0.20) !important;
+}
 @media (max-width: 820px) {
-  .gradio-container { padding: 8px !important; }
+  html, body { overflow-x: hidden; }
+  .gradio-container {
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 8px !important;
+  }
   #title h1 { font-size: 1.35rem !important; line-height: 1.2 !important; }
   #title p { font-size: 0.9rem !important; }
-  .tabs { overflow-x: auto; }
-  .wrap, .contain { gap: 8px !important; }
-  .gradio-row { flex-direction: column !important; }
-  .gradio-column { min-width: 100% !important; width: 100% !important; }
-  .gradio-chatbot { height: 420px !important; }
-  textarea, input, select { font-size: 16px !important; }
-  button { width: 100%; min-height: 46px; }
+  .tabs, .tab-nav, [role="tablist"] {
+    overflow-x: auto !important;
+    flex-wrap: nowrap !important;
+    scrollbar-width: thin;
+  }
+  [role="tab"] {
+    flex: 0 0 auto !important;
+    white-space: nowrap !important;
+    min-height: 44px !important;
+  }
+  .wrap, .contain, .form, .block, .panel { gap: 8px !important; }
+  .gradio-row, .row {
+    flex-direction: column !important;
+    gap: 8px !important;
+  }
+  .gradio-column, .column {
+    min-width: 100% !important;
+    width: 100% !important;
+    flex: 1 1 auto !important;
+  }
+  .gradio-chatbot, [data-testid="bot"] {
+    height: min(58vh, 520px) !important;
+    min-height: 360px !important;
+  }
+  textarea {
+    min-height: 96px !important;
+    font-size: 16px !important;
+    line-height: 1.35 !important;
+  }
+  input, select {
+    min-height: 44px !important;
+    font-size: 16px !important;
+  }
+  button {
+    width: 100% !important;
+    min-height: 48px !important;
+    padding: 10px 12px !important;
+  }
+  label, .label-wrap, .prose {
+    overflow-wrap: anywhere;
+  }
+  .mobile-priority {
+    margin-bottom: 12px !important;
+  }
+  .mobile-priority .prose {
+    font-size: 0.92rem !important;
+  }
+}
+@media (max-width: 480px) {
+  .gradio-container { padding: 6px !important; }
+  #title h1 { font-size: 1.15rem !important; }
+  .gradio-chatbot, [data-testid="bot"] {
+    height: 54vh !important;
+    min-height: 320px !important;
+  }
+  textarea { min-height: 84px !important; }
 }
 """
 
@@ -1097,7 +1235,7 @@ with gr.Blocks(title="K3Q-Prime 7/8 Native v1.7.0") as demo:
             gr.Markdown("Standard: segmentierter SFT-Lauf im Hintergrund. Validation wird automatisch ueber Dateinamen wie `val` oder `validation` erkannt.")
             with gr.Row():
                 planned_limit = gr.Number(value=20000, label="Samples maximal")
-                planned_steps = gr.Number(value=3000, label="Max Steps")
+                planned_steps = gr.Number(value=30000, label="Max Steps")
                 planned_batch = gr.Number(value=8, label="Batch")
                 planned_lr = gr.Number(value=6.0e-5, label="Learning Rate")
                 planned_gate = gr.Number(value=1.1, label="Final Eval-Loss Gate")
@@ -1195,6 +1333,34 @@ with gr.Blocks(title="K3Q-Prime 7/8 Native v1.7.0") as demo:
             "Das native Modell schreibt den konkreten Lernprompt selbst. Vor der Ausführung prüft ein separater Gate den Prompt auf Bezug, Handlungsfähigkeit, Qualität und Safety. "
             "Ausgeführt werden ausschließlich freigegebene Aktionen (Quellensuche bzw. verifiziertes Training), niemals beliebiger Code. Standard ist aus."
         )
+        with gr.Accordion("Mobile Schnellkonfiguration", open=True, elem_classes=["mobile-priority"]):
+            with gr.Row():
+                si_m_enabled = gr.Checkbox(value=getattr(cfg, "self_improvement_plugin_enabled", False), label="Plugin aktiv")
+                si_m_mode = gr.Dropdown(["observe", "queue", "learn"], value=getattr(cfg, "self_improvement_mode", "observe"), label="Modus")
+                si_m_interval = gr.Number(value=getattr(cfg, "self_improvement_interval_seconds", 60), label="Intervall Sek.")
+            with gr.Row():
+                si_m_lookup = gr.Checkbox(value=getattr(cfg, "self_improvement_allow_source_lookup", False), label="Lokale Quellen")
+                si_m_wikipedia = gr.Checkbox(value=getattr(cfg, "self_improvement_allow_wikipedia_lookup", False), label="Wikipedia")
+                si_m_training = gr.Checkbox(value=getattr(cfg, "self_improvement_allow_self_training", False), label="Selbsttraining")
+                si_m_require_idle = gr.Checkbox(value=getattr(cfg, "self_improvement_require_idle_for_self_train", True), label="Nur Leerlauf")
+            si_m_hq_root = gr.Textbox(value=getattr(cfg, "self_improvement_hq_root", "D:/ki training"), label="HQ-Daten Root", lines=1)
+            with gr.Row():
+                si_m_action_gate = gr.Number(value=getattr(cfg, "self_improvement_action_gate", 0.72), label="Aktions-Gate")
+                si_m_risk_gate = gr.Number(value=getattr(cfg, "self_improvement_risk_gate", 0.35), label="Risiko-Gate")
+            with gr.Row():
+                si_m_train_steps = gr.Number(value=getattr(cfg, "self_improvement_self_train_max_steps", 120), label="Train Steps")
+                si_m_train_lr = gr.Number(value=getattr(cfg, "self_improvement_self_train_lr", 1e-5), label="Train LR")
+                si_m_train_gate = gr.Number(value=getattr(cfg, "self_improvement_self_train_eval_loss_gate", 1.20), label="Eval-Gate")
+            with gr.Row():
+                si_m_save = gr.Button("Speichern", variant="primary")
+                si_m_status = gr.Button("Status")
+            with gr.Row():
+                si_m_tick = gr.Button("Zyklus testen")
+                si_m_queue = gr.Button("Queue trainieren")
+            with gr.Row():
+                si_m_start = gr.Button("Loop starten")
+                si_m_stop = gr.Button("Loop stoppen", variant="stop")
+            si_m_out = gr.Markdown(value=self_improvement_status())
         with gr.Row():
             si_enabled = gr.Checkbox(value=getattr(cfg, "self_improvement_plugin_enabled", False), label="Plugin aktiv")
             si_mode = gr.Dropdown(["observe", "queue", "learn"], value=getattr(cfg, "self_improvement_mode", "observe"), label="Modus")
@@ -1258,6 +1424,30 @@ with gr.Blocks(title="K3Q-Prime 7/8 Native v1.7.0") as demo:
             si_loop_start = gr.Button("Idle-Loop starten")
             si_loop_stop = gr.Button("Idle-Loop stoppen", variant="stop")
         si_out = gr.Markdown(value=self_improvement_status())
+        si_m_save.click(
+            save_mobile_self_improvement_settings,
+            inputs=[
+                si_m_enabled,
+                si_m_mode,
+                si_m_lookup,
+                si_m_wikipedia,
+                si_m_training,
+                si_m_interval,
+                si_m_action_gate,
+                si_m_risk_gate,
+                si_m_hq_root,
+                si_m_train_steps,
+                si_m_train_lr,
+                si_m_train_gate,
+                si_m_require_idle,
+            ],
+            outputs=[si_m_out],
+        )
+        si_m_status.click(self_improvement_status, outputs=[si_m_out])
+        si_m_tick.click(self_improvement_tick, outputs=[si_m_out])
+        si_m_queue.click(self_improvement_process_queue, outputs=[si_m_out])
+        si_m_start.click(start_self_improvement_loop, outputs=[si_m_out])
+        si_m_stop.click(stop_self_improvement_loop, outputs=[si_m_out])
         si_save.click(
             save_self_improvement_settings,
             inputs=[
@@ -1457,4 +1647,10 @@ if __name__ == "__main__":
     # setting K3Q_SERVER_NAME=0.0.0.0 and should then add network authentication.
     server_name = os.environ.get("K3Q_SERVER_NAME", "127.0.0.1").strip() or "127.0.0.1"
     show_error = os.environ.get("K3Q_SHOW_ERROR", "0").strip().lower() in {"1", "true", "yes"}
-    demo.launch(server_name=server_name, server_port=7860, show_error=show_error, css=CSS, theme=gr.themes.Soft())
+    launch_kwargs = {"server_name": server_name, "server_port": 7860, "show_error": show_error}
+    launch_params = inspect.signature(demo.launch).parameters
+    if "css" in launch_params:
+        launch_kwargs["css"] = CSS
+    if "theme" in launch_params:
+        launch_kwargs["theme"] = gr.themes.Soft()
+    demo.launch(**launch_kwargs)
